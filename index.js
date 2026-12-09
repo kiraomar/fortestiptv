@@ -6,7 +6,7 @@ const https = require("https");
 
 let puppeteer = null;
 try { puppeteer = require("puppeteer"); console.log("[Puppeteer] ✅"); }
-catch (e) { console.log("[Puppeteer] ⚠️ not installed — HTML pages may fail"); }
+catch (e) { console.log("[Puppeteer] ⚠️ not installed"); }
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -15,13 +15,8 @@ app.use(express.urlencoded({ extended: true }));
 
 const SSL_AGENT = new https.Agent({ rejectUnauthorized: false, keepAlive: true });
 
-// ==========================================
-// كاشات (ثلاث طبقات للحفاظ على الحيوية)
-// ==========================================
-const generalCache = new NodeCache({ stdTTL: 120, checkperiod: 30 });      // liveData, channels
-const masterCache = new NodeCache({ stdTTL: 120, checkperiod: 30 });       // master playlist
-const variantInfoCache = new NodeCache({ stdTTL: 60, checkperiod: 20 });   // info المصدر
-const liveM3u8Cache = new NodeCache({ stdTTL: 2, checkperiod: 1 });        // m3u8 الحي (2 ثانية!)
+const generalCache = new NodeCache({ stdTTL: 120, checkperiod: 30 });
+const liveM3u8Cache = new NodeCache({ stdTTL: 2, checkperiod: 1 });
 const activeRequests = new Map();
 
 async function cached(key, fn, cache, ttl) {
@@ -42,9 +37,7 @@ async function cached(key, fn, cache, ttl) {
     return await p;
 }
 
-// ==========================================
 // AES
-// ==========================================
 const KEY = CryptoJS.enc.Utf8.parse("0123456789abcdef");
 const IV = CryptoJS.enc.Utf8.parse("fedcba9876543210");
 function encryptAES(d) {
@@ -76,9 +69,6 @@ function parseDataUrl(dataUrl, fallbackAgent) {
     }
 }
 
-// ==========================================
-// sendRequest
-// ==========================================
 async function sendRequest(channelId, urlData, agent, encryptedRawData = "", endpoint = "getLiveByRedirect") {
     const postData = {
         "user_id": "_82668_1785761367217_notloggedin.com_dramalive3", "device_id": "e603540e-ed93-47a3-bec6-a15f7f056604",
@@ -98,16 +88,9 @@ async function sendRequest(channelId, urlData, agent, encryptedRawData = "", end
     return { encrypted_response: encStr, decrypted_response: JSON.parse(decryptAES(encStr)) };
 }
 
-// ==========================================
-// 🔥 الإصلاح الجوهري: resolveRedirectUrl يفك JSON أولاً
-// ==========================================
 async function resolveRedirectUrl(channelId, wrappedUrl) {
-    let currentUrl = wrappedUrl;
-    let currentAgent = "redirect";
-    let baseHeaders = {};
-    let iframeHint = null;
+    let currentUrl = wrappedUrl, currentAgent = "redirect", baseHeaders = {}, iframeHint = null;
 
-    // ⚡ فك التغليف: هذه الخطوة كانت مفقودة سابقاً!
     if (wrappedUrl.startsWith("{")) {
         try {
             const obj = JSON.parse(wrappedUrl);
@@ -115,36 +98,24 @@ async function resolveRedirectUrl(channelId, wrappedUrl) {
             currentAgent = obj.agent || "redirect";
             baseHeaders = obj.headers || {};
             iframeHint = obj.iframe || null;
-
-            // إذا لم يكن redirect (مثل: agent=Mozilla)، أرجع الرابط مباشرة
             if (currentAgent !== "redirect" && currentAgent !== "double_redirect") {
                 return {
-                    url: currentUrl,
-                    agent: currentAgent,
+                    url: currentUrl, agent: currentAgent,
                     headers: { ...DEFAULT_HEADERS, ...baseHeaders },
-                    drm: obj.drm || null,
-                    mediatype: obj.mediatype || null,
-                    iframe: iframeHint
+                    drm: obj.drm || null, mediatype: obj.mediatype || null, iframe: iframeHint
                 };
             }
-        } catch (e) {
-            currentUrl = wrappedUrl;
-        }
+        } catch (e) { currentUrl = wrappedUrl; }
     }
 
-    // أرسل الرابط الخام + agent
     let encryptedRawData = "", maxSteps = 6, lastData = null;
-
     while (maxSteps-- > 0) {
         const endpoint = currentAgent === "double_redirect" ? "getLiveByDoubleRedirect" : "getLiveByRedirect";
         let result = null;
-        try {
-            result = await sendRequest(channelId, currentUrl, currentAgent, encryptedRawData, endpoint);
-        } catch (e) {
-            return null;
-        }
+        try { result = await sendRequest(channelId, currentUrl, currentAgent, encryptedRawData, endpoint); }
+        catch (e) { return null; }
 
-        if (!result || !result.decrypted_response?.data) return null;
+        if (!result?.decrypted_response?.data) return null;
         const data = result.decrypted_response.data;
         if (!data.url) return null;
 
@@ -153,13 +124,11 @@ async function resolveRedirectUrl(channelId, wrappedUrl) {
         lastData = parsed;
 
         if (newAgent === "advanced" || newAgent === "stop") {
-            if (parsed.url && parsed.url.includes(".LS.V2") && result.encrypted_response && !encryptedRawData) {
+            if (parsed.url?.includes(".LS.V2") && result.encrypted_response && !encryptedRawData) {
                 encryptedRawData = result.encrypted_response.trim();
-                currentUrl = data.url;
-                currentAgent = "double_redirect";
-                continue;
+                currentUrl = data.url; currentAgent = "double_redirect"; continue;
             }
-            if (parsed.url && parsed.url.startsWith("http")) {
+            if (parsed.url?.startsWith("http")) {
                 parsed.headers = { ...DEFAULT_HEADERS, ...baseHeaders, ...(parsed.headers || {}) };
                 if (iframeHint && !parsed.iframe) parsed.iframe = iframeHint;
                 return parsed;
@@ -167,14 +136,10 @@ async function resolveRedirectUrl(channelId, wrappedUrl) {
             break;
         }
         if (newAgent === "redirect" || newAgent === "double_redirect") {
-            currentUrl = data.url;
-            currentAgent = newAgent;
-            encryptedRawData = "";
-            continue;
+            currentUrl = data.url; currentAgent = newAgent; encryptedRawData = ""; continue;
         }
         break;
     }
-
     if (lastData?.url?.startsWith("http")) {
         lastData.headers = { ...DEFAULT_HEADERS, ...baseHeaders, ...(lastData.headers || {}) };
         return lastData;
@@ -182,9 +147,21 @@ async function resolveRedirectUrl(channelId, wrappedUrl) {
     return null;
 }
 
-// ==========================================
-// Puppeteer (اختياري)
-// ==========================================
+async function stealthFetch(url, headers = {}, timeout = 15000) {
+    try {
+        const res = await axios.get(url, {
+            headers: { "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9", ...headers },
+            timeout, httpsAgent: SSL_AGENT, maxRedirects: 10,
+            validateStatus: () => true, responseType: 'arraybuffer', decompress: true
+        });
+        if (res.status === 200) {
+            return { status: 200, data: res.data, contentType: (res.headers['content-type'] || '').toLowerCase() };
+        }
+        return { status: res.status, error: `HTTP ${res.status}` };
+    } catch (e) { return { status: 0, error: e.message }; }
+}
+
+// Puppeteer helpers
 let _browser = null, _bp = null;
 async function getBrowser() {
     if (!puppeteer) return null;
@@ -192,19 +169,15 @@ async function getBrowser() {
     if (_bp) return await _bp;
     _bp = (async () => {
         try {
-            _browser = await puppeteer.launch({
-                headless: "new",
-                args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--ignore-certificate-errors"]
-            });
+            _browser = await puppeteer.launch({ headless: "new", args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--ignore-certificate-errors"] });
             _browser.on('disconnected', () => { _browser = null; _bp = null; });
             return _browser;
-        } catch (e) { _bp = null; return null; }
-        finally { _bp = null; }
+        } catch (e) { _bp = null; return null; } finally { _bp = null; }
     })();
     return await _bp;
 }
 
-async function puppeteerCapture(pageUrl, headers = {}, waitMs = 6000) {
+async function puppeteerCapture(pageUrl, headers = {}, waitMs = 5000) {
     const browser = await getBrowser();
     if (!browser) return null;
     let page = null;
@@ -221,26 +194,12 @@ async function puppeteerCapture(pageUrl, headers = {}, waitMs = 6000) {
                 if (u.includes(".m3u8") || ct.includes("mpegurl")) m3u8s.add(u);
             } catch (e) {}
         });
-        await page.goto(pageUrl, { waitUntil: "networkidle2", timeout: 25000 }).catch(() => {});
+        await page.goto(pageUrl, { waitUntil: "networkidle2", timeout: 20000 }).catch(() => {});
         await new Promise(r => setTimeout(r, waitMs));
         const html = await page.content().catch(() => "");
         return { html, m3u8s: [...m3u8s] };
     } catch (e) { return null; }
     finally { if (page) await page.close().catch(() => {}); }
-}
-
-async function stealthFetch(url, headers = {}, timeout = 15000) {
-    try {
-        const res = await axios.get(url, {
-            headers: { "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9", ...headers },
-            timeout, httpsAgent: SSL_AGENT, maxRedirects: 10,
-            validateStatus: () => true, responseType: 'arraybuffer', decompress: true
-        });
-        if (res.status === 200) {
-            return { status: 200, data: res.data, contentType: (res.headers['content-type'] || '').toLowerCase(), engine: 'axios' };
-        }
-    } catch (e) {}
-    return { status: 0, error: "fetch failed" };
 }
 
 function extractM3u8FromHtml(html, baseUrl) {
@@ -258,9 +217,6 @@ function extractM3u8FromHtml(html, baseUrl) {
     return [...set];
 }
 
-// ==========================================
-// liveData + candidates
-// ==========================================
 async function getLiveData(id_live) {
     return await cached(`livedata_${id_live}`, async () => {
         const postData = {
@@ -296,9 +252,6 @@ function buildCandidates(liveData) {
     return out;
 }
 
-// ==========================================
-// resolveOneCandidate
-// ==========================================
 async function resolveOneCandidate(id_live, c, timeout = 15000) {
     try {
         let info = null;
@@ -403,34 +356,41 @@ async function measureBitrate(m3u8, finalUrl, headers) {
         try {
             const head = await axios.head(fullUrl, {
                 headers: { ...headers, "Accept": "*/*" },
-                httpsAgent: SSL_AGENT, timeout: 4000, validateStatus: () => true
+                httpsAgent: SSL_AGENT, timeout: 3000, validateStatus: () => true
             });
             const cl = parseInt(head.headers['content-length'] || '0');
             if (cl > 0) return Math.round((cl * 8) / dur);
-        } catch (e) {}
-        try {
-            const get = await axios.get(fullUrl, {
-                headers: { ...headers, "Accept": "*/*", "Range": "bytes=0-65535" },
-                httpsAgent: SSL_AGENT, timeout: 4000, responseType: 'arraybuffer', validateStatus: () => true
-            });
-            const cl = parseInt(get.headers['content-length'] || '0');
-            if (cl > 0) {
-                const total = parseInt(get.headers['content-range']?.split('/')[1] || '0');
-                const realSize = total > 0 ? total : cl;
-                return Math.round((realSize * 8) / dur);
-            }
         } catch (e) {}
         return null;
     } catch (e) { return null; }
 }
 
 // ==========================================
-// 🎬 Master Playlist — كل المصادر (ناجحة + فاشلة)
+// 🆕 Base64 helpers للـ Variant URLs
+// ==========================================
+function encodeVariant(v) {
+    const payload = JSON.stringify({
+        u: v.resolved.finalUrl,
+        h: v.resolved.headers || {}
+    });
+    return Buffer.from(payload).toString('base64url');
+}
+
+function decodeVariant(d) {
+    try {
+        return JSON.parse(Buffer.from(d, 'base64url').toString('utf-8'));
+    } catch (e) { return null; }
+}
+
+// ==========================================
+// 🎬 Master Playlist
 // ==========================================
 app.get("/play/:id.m3u8", async (req, res) => {
     try {
         const id_live = req.params.id;
-        let variants = masterCache.get(`master_${id_live}`);
+        const showAll = req.query.all === "1";
+        const cacheKey = `master_${id_live}_${showAll ? 'all' : 'ok'}`;
+        let variants = generalCache.get(cacheKey);
 
         if (!variants) {
             const liveData = await getLiveData(id_live);
@@ -439,48 +399,47 @@ app.get("/play/:id.m3u8", async (req, res) => {
             const candidates = buildCandidates(liveData);
             if (!candidates.length) return res.status(404).type("text/plain").send("#EXTM3U\n# No URLs");
 
-            console.log(`[play] ${id_live}: resolving ${candidates.length} candidates...`);
-
-            // حل كل المرشحين بالتوازي
+            // حل كل المصادر بالتوازي مع timeout قصير (Vercel 10s limit)
             const results = await Promise.allSettled(
                 candidates.map(async (c) => {
                     const t0 = Date.now();
-                    const resolved = await resolveOneCandidate(id_live, c, 18000);
+                    const resolved = await Promise.race([
+                        resolveOneCandidate(id_live, c, 5000),
+                        new Promise(resolve => setTimeout(() => resolve({ success: false, error: "timeout" }), 5500))
+                    ]);
                     return { c, resolved, latency: Date.now() - t0 };
                 })
             );
 
-            const variantsWithStatus = [];
+            const all = [];
             for (const r of results) {
                 if (r.status === 'fulfilled') {
                     const v = r.value;
                     if (v.resolved?.success) {
                         const br = await measureBitrate(v.resolved.m3u8, v.resolved.finalUrl, v.resolved.headers || DEFAULT_HEADERS);
-                        variantsWithStatus.push({
+                        all.push({
                             c: v.c, resolved: v.resolved,
-                            bitrate: br || 1500000, latency: v.latency,
-                            success: true
+                            bitrate: br || 1500000, latency: v.latency, success: true
                         });
                     } else {
-                        variantsWithStatus.push({
-                            c: v.c, resolved: null,
-                            bitrate: 100000, latency: v.latency,
-                            success: false, error: v.resolved?.error
+                        all.push({
+                            c: v.c, resolved: null, bitrate: null,
+                            latency: v.latency, success: false, error: v.resolved?.error
                         });
                     }
                 }
             }
 
-            // الناجحة أولاً (bitrate تصاعدي)، ثم الفاشلة
-            const success = variantsWithStatus.filter(v => v.success).sort((a, b) => a.bitrate - b.bitrate);
-            const failed = variantsWithStatus.filter(v => !v.success);
+            const success = all.filter(v => v.success).sort((a, b) => a.bitrate - b.bitrate);
+            const failed = all.filter(v => !v.success);
 
-            variants = [...success, ...failed];
-            masterCache.set(`master_${id_live}`, variants, 120);
+            variants = showAll ? [...success, ...failed] : success;
 
-            console.log(`[play] ${id_live}: ${success.length}/${candidates.length} ✅ | ${failed.length} ⚠️`);
+            console.log(`[play] ${id_live}: ${success.length} ✅ | ${failed.length} ⚠️`);
             success.forEach(v => console.log(`  ✅ #${v.c.idx}: ${Math.round(v.bitrate / 1000)}K`));
             failed.forEach(v => console.log(`  ⚠️ #${v.c.idx}: ${v.error}`));
+
+            generalCache.set(cacheKey, variants, 60);
         }
 
         const proto = req.headers["x-forwarded-proto"] || req.protocol;
@@ -500,16 +459,19 @@ app.get("/play/:id.m3u8", async (req, res) => {
             if (v.success) {
                 const bw = Math.round(v.bitrate);
                 const res = resFromBitrate(bw);
+                const encoded = encodeVariant(v);
                 master += `#EXT-X-STREAM-INF:BANDWIDTH=${bw},RESOLUTION=${res},NAME="سيرفر ${v.c.idx} (${Math.round(bw / 1000)}K)"\n`;
+                master += `${srv}/play/${id_live}/v/${v.c.idx}.m3u8?d=${encoded}\n`;
             } else {
-                master += `#EXT-X-STREAM-INF:BANDWIDTH=100000,RESOLUTION=426x240,NAME="سيرفر ${v.c.idx} ⚠️"\n`;
+                // الفاشلة: bitrate عالي جداً حتى لا يختارها ExoPlayer تلقائياً
+                master += `#EXT-X-STREAM-INF:BANDWIDTH=9999999,RESOLUTION=426x240,NAME="سيرفر ${v.c.idx} ⚠️"\n`;
+                master += `${srv}/play/${id_live}/v/${v.c.idx}.m3u8\n`;
             }
-            master += `${srv}/play/${id_live}/v/${v.c.idx}.m3u8\n`;
         });
 
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
         res.setHeader("Access-Control-Allow-Origin", "*");
-        res.setHeader("Cache-Control", "no-cache");
+        res.setHeader("Cache-Control", "public, max-age=60");
         return res.send(master);
 
     } catch (e) {
@@ -519,17 +481,26 @@ app.get("/play/:id.m3u8", async (req, res) => {
 });
 
 // ==========================================
-// 🎬 Variant — m3u8 حي لكل مصدر (كاش 2 ثانية فقط)
+// 🎬 Variant — stateless (base64 في URL)
 // ==========================================
 app.get("/play/:id/v/:idx.m3u8", async (req, res) => {
     try {
         const id_live = req.params.id;
         const idx = parseInt(req.params.idx);
-        const vKey = `v_${id_live}_${idx}`;
+        const { d } = req.query;
 
-        // 1) info المصدر (كاش 60 ثانية — finalUrl و headers لا تتغير)
-        let info = variantInfoCache.get(vKey);
-        if (!info) {
+        let finalUrl, headers;
+
+        if (d) {
+            // مسار سريع — من base64
+            const decoded = decodeVariant(d);
+            if (!decoded?.u) {
+                return res.status(400).type("text/plain").send("#EXTM3U\n# Invalid variant data");
+            }
+            finalUrl = decoded.u;
+            headers = decoded.h || DEFAULT_HEADERS;
+        } else {
+            // مسار بطيء — إعادة حل المصدر (للمصادر الفاشلة)
             const liveData = await getLiveData(id_live);
             if (!liveData) return res.status(404).type("text/plain").send("#EXTM3U\n# Not found");
 
@@ -537,49 +508,50 @@ app.get("/play/:id/v/:idx.m3u8", async (req, res) => {
             const c = candidates.find(x => x.idx === idx);
             if (!c) return res.status(404).type("text/plain").send("#EXTM3U\n# Variant not found");
 
-            const r = await resolveOneCandidate(id_live, c, 25000);
+            const r = await resolveOneCandidate(id_live, c, 12000);
             if (!r.success) {
                 return res.status(502).type("text/plain").send(
-                    `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n# Variant ${idx} failed: ${r.error}`
+                    `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n` +
+                    `# المصدر ${idx} غير متاح من هذا الخادم\n# السبب: ${r.error}`
                 );
             }
-            info = r;
-            variantInfoCache.set(vKey, info, 60);
+            finalUrl = r.finalUrl;
+            headers = r.headers;
         }
 
-        // 2) m3u8 الحي — كاش 2 ثانية فقط
-        const liveKey = `live_${id_live}_${idx}`;
+        // جلب m3u8 الحي (كاش 2 ثانية)
+        const liveKey = `live_${id_live}_${idx}_${Buffer.from(finalUrl).toString('base64').slice(0, 20)}`;
         let m3u8 = liveM3u8Cache.get(liveKey);
 
         if (!m3u8) {
-            const fetched = await stealthFetch(info.finalUrl, info.headers || DEFAULT_HEADERS, 10000);
+            const fetched = await stealthFetch(finalUrl, headers || DEFAULT_HEADERS, 10000);
             if (fetched.status !== 200) {
-                return res.status(502).type("text/plain").send(`#EXTM3U\n# Live fetch failed (status ${fetched.status})`);
+                return res.status(502).type("text/plain").send(
+                    `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n# تعذر جلب المحتوى (${fetched.error || fetched.status})`
+                );
             }
             m3u8 = Buffer.from(fetched.data).toString('utf-8');
             if (!m3u8.trim().startsWith('#EXTM3U')) {
-                return res.status(502).type("text/plain").send(`#EXTM3U\n# Not m3u8`);
+                return res.status(502).type("text/plain").send(`#EXTM3U\n# ليس m3u8`);
             }
-            liveM3u8Cache.set(liveKey, m3u8, 2); // 2 ثانية
+            liveM3u8Cache.set(liveKey, m3u8, 2);
         }
 
-        // 3) إعادة كتابة القطع والمفاتيح عبر proxy
-        const baseUrl = info.finalUrl.substring(0, info.finalUrl.lastIndexOf("/") + 1);
-        const referer = info.headers?.Referer || info.finalUrl;
-        const ua = info.headers?.["User-Agent"] || DEFAULT_AGENT;
+        // إعادة كتابة القطع والمفاتيح
+        const baseUrl = finalUrl.substring(0, finalUrl.lastIndexOf("/") + 1);
+        const referer = headers?.Referer || finalUrl;
+        const ua = headers?.["User-Agent"] || DEFAULT_AGENT;
         const proto = req.headers["x-forwarded-proto"] || req.protocol;
         const srv = `${proto}://${req.get("host")}`;
 
         let processed = m3u8;
 
-        // المفاتيح
         processed = processed.replace(/#EXT-X-KEY:([^,\n]+)(?:,URI="([^"]+)")?/g, (m, _, ku) => {
             if (!ku) return m;
             const full = ku.startsWith("http") ? ku : baseUrl + ku;
             return m.replace(ku, `${srv}/proxy/key?url=${encodeURIComponent(full)}&referer=${encodeURIComponent(referer)}&ua=${encodeURIComponent(ua)}`);
         });
 
-        // القطع (مع الحفاظ على EXTINF و EXT-X-* كما هي)
         processed = processed.split("\n").map(line => {
             const t = line.trim();
             if (t && !t.startsWith("#")) {
@@ -591,7 +563,7 @@ app.get("/play/:id/v/:idx.m3u8", async (req, res) => {
 
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
         res.setHeader("Access-Control-Allow-Origin", "*");
-        res.setHeader("Cache-Control", "no-cache");
+        res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
         return res.send(processed);
 
     } catch (e) {
@@ -600,7 +572,7 @@ app.get("/play/:id/v/:idx.m3u8", async (req, res) => {
 });
 
 // ==========================================
-// 🔑 Proxy المفتاح
+// Proxy key/segment
 // ==========================================
 app.get("/proxy/key", async (req, res) => {
     try {
@@ -617,19 +589,13 @@ app.get("/proxy/key", async (req, res) => {
     } catch (e) { res.status(500).send(e.message); }
 });
 
-// ==========================================
-// 📦 Proxy القطع — سريع جداً (axios فقط، لا puppeteer)
-// ==========================================
 app.get("/proxy/segment", async (req, res) => {
     try {
         const url = req.query.url, referer = req.query.referer || "", ua = req.query.ua || DEFAULT_AGENT;
-
         const variations = [
-            { "Referer": referer, "User-Agent": ua, "Accept": "*/*", "Connection": "keep-alive" },
-            { "User-Agent": ua, "Accept": "*/*", "Connection": "keep-alive" },
-            { "Referer": (() => { try { return new URL(referer || url).origin + "/"; } catch(e) { return ""; } })(), "User-Agent": ua, "Accept": "*/*" }
+            { "Referer": referer, "User-Agent": ua, "Accept": "*/*" },
+            { "User-Agent": ua, "Accept": "*/*" },
         ];
-
         for (const h of variations) {
             try {
                 const r = await axios.get(url, {
@@ -650,7 +616,7 @@ app.get("/proxy/segment", async (req, res) => {
 });
 
 // ==========================================
-// باقي المسارات
+// باقي المسارات (channels, stream, search, ...)
 // ==========================================
 app.get("/channels", async (req, res) => {
     try {
