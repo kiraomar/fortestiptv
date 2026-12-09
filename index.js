@@ -636,4 +636,316 @@ app.get("/play/:id/v/:idx.m3u8", async (req, res) => {
                 }
             } else {
                 variantCache.del(vKey);
-                return res.redirect(`/play/${id
+                return res.redirect(`/play/${id}/v/${idx}.m3u8`);
+            }
+        }
+
+        const finalUrl = cached_v.finalUrl;
+        const baseUrl = finalUrl.substring(0, finalUrl.lastIndexOf("/") + 1);
+        const referer = cached_v.headers?.Referer || finalUrl;
+        const ua = cached_v.headers?.["User-Agent"] || DEFAULT_AGENT;
+        const proto = req.headers["x-forwarded-proto"] || req.protocol;
+        const srv = `${proto}://${req.get("host")}`;
+
+        let processed = cached_v.m3u8;
+
+        processed = processed.replace(/#EXT-X-KEY:([^,\n]+)(?:,URI="([^"]+)")?/g, (m, _, ku) => {
+            if (!ku) return m;
+            const full = ku.startsWith("http") ? ku : baseUrl + ku;
+            return m.replace(ku, `${srv}/proxy/key?url=${encodeURIComponent(full)}&referer=${encodeURIComponent(referer)}&ua=${encodeURIComponent(ua)}`);
+        });
+
+        processed = processed.split("\n").map(line => {
+            const t = line.trim();
+            if (t && !t.startsWith("#")) {
+                const full = t.startsWith("http") ? t : baseUrl + t;
+                return `${srv}/proxy/segment?url=${encodeURIComponent(full)}&referer=${encodeURIComponent(referer)}&ua=${encodeURIComponent(ua)}`;
+            }
+            return line;
+        }).join("\n");
+
+        res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+        res.setHeader("Access-Control-Allow-Origin", "*");
+        res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+        return res.send(processed);
+    } catch (e) {
+        return res.status(500).type("text/plain").send(`#EXTM3U\n# Error: ${e.message}`);
+    }
+});
+
+// ==========================================
+// 📦 proxy/segment — مع فك تشفير k9x
+// ==========================================
+app.get("/proxy/segment", async (req, res) => {
+    try {
+        const url = req.query.url, referer = req.query.referer || "", ua = req.query.ua || DEFAULT_AGENT;
+        const origin = (() => { try { return new URL(referer || url).origin + "/"; } catch (e) { return ""; } })();
+
+        const headersList = [
+            { "Referer": referer, "User-Agent": ua, "Accept": "*/*" },
+            { "Referer": origin, "User-Agent": ua, "Accept": "*/*" },
+            { "User-Agent": ua, "Accept": "*/*" }
+        ];
+
+        let rawData = null;
+
+        for (const h of headersList) {
+            try {
+                const r = await axios.get(url, {
+                    headers: h, httpsAgent: SSL_AGENT,
+                    responseType: "arraybuffer", timeout: 12000,
+                    validateStatus: () => true, maxRedirects: 5, decompress: false
+                });
+                if (r.status === 200 || r.status === 206) {
+                    rawData = r.data;
+                    break;
+                }
+            } catch (e) {}
+        }
+
+        if (!rawData) return res.status(502).send("segment fail");
+
+        const filename = url.split('/').pop() || '';
+        const decodings = tryDecodings(rawData, filename);
+
+        let finalData = rawData;
+        if (decodings.length > 0) {
+            finalData = decodings[0].data;
+            console.log(`[/seg] ${filename.substring(0, 40)} → ${decodings[0].name} (${rawData.length}→${finalData.length}b) TS:${decodings[0].isTS}`);
+        } else {
+            console.log(`[/seg] ${filename.substring(0, 40)} NO-DECODE (${rawData.length}b)`);
+        }
+
+        res.set("Content-Type", "video/mp2t");
+        res.set("Access-Control-Allow-Origin", "*");
+        res.set("Cache-Control", "no-cache");
+        return res.send(finalData);
+    } catch (e) { return res.status(500).send(e.message); }
+});
+
+// ==========================================
+// 📦 proxy/key
+// ==========================================
+app.get("/proxy/key", async (req, res) => {
+    try {
+        const r = await axios.get(req.query.url, {
+            headers: { "Referer": req.query.referer || "", "User-Agent": req.query.ua || DEFAULT_AGENT, "Accept": "*/*" },
+            httpsAgent: SSL_AGENT, responseType: "arraybuffer", timeout: 8000, validateStatus: () => true, maxRedirects: 5
+        });
+        if (r.status !== 200) return res.status(502).send("key fail");
+        res.set("Content-Type", "application/octet-stream");
+        res.set("Access-Control-Allow-Origin", "*");
+        return res.send(r.data);
+    } catch (e) { res.status(500).send(e.message); }
+});
+
+// ==========================================
+// 🔍 DEBUG — تشخيص فك التشفير
+// ==========================================
+app.get("/debug/segment", async (req, res) => {
+    try {
+        const url = req.query.url, referer = req.query.referer || "";
+        if (!url) return res.status(400).json({ error: "url required" });
+
+        const r = await axios.get(url, {
+            headers: { "Referer": referer, "User-Agent": DEFAULT_AGENT, "Accept": "*/*" },
+            httpsAgent: SSL_AGENT, responseType: "arraybuffer", timeout: 12000,
+            validateStatus: () => true, maxRedirects: 5
+        });
+
+        if (r.status !== 200 && r.status !== 206) {
+            return res.json({ error: `HTTP ${r.status}` });
+        }
+
+        const raw = r.data;
+        const filename = url.split('/').pop() || '';
+        const decodings = tryDecodings(raw, filename);
+        const direct = validateTS(raw);
+
+        res.json({
+            filename,
+            size: raw.length,
+            httpStatus: r.status,
+            contentType: r.headers['content-type'],
+            first32_hex: raw.slice(0, 32).toString('hex'),
+            first32_ascii: raw.slice(0, 32).toString('ascii'),
+            directTS: { valid: direct.valid, offset: direct.offset, hits: direct.hits },
+            attempts: decodings.map(d => ({
+                method: d.name,
+                score: d.score,
+                size: d.data.length,
+                isTS: d.isTS,
+                first16_hex: d.data.slice(0, 16).toString('hex')
+            })),
+            recommendation: decodings.length > 0 && decodings[0].isTS
+                ? `✅ فك ناجح: ${decodings[0].name}`
+                : direct.valid
+                ? "✅ TS أصلي — لا تشفير"
+                : "❌ لم يُفك — المفتاح ديناميكي (يحتاج Puppeteer)"
+        });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ==========================================
+// باقي المسارات
+// ==========================================
+app.get("/channels", async (req, res) => {
+    try {
+        const topic = req.query.topic || "arabic_sport";
+        const data = await cached(`ch_${topic}`, async () => {
+            const p = {
+                "user_id": "_82668_1785761367217_notloggedin.com_dramalive3", "device_id": "e603540e-ed93-47a3-bec6-a15f7f056604",
+                "device_api": "28", "version_name": "187", "language": "ar", "timezone": "Europe/Istanbul",
+                "device_type": "phone", "KEY_ACTIVATED_TYPE": "232425", "store": "direct", "isStoreVersion": false,
+                "isPremium": false, "isCoupon_active": false, "hideAds": false,
+                "appCount": "{}", "mainServer": "http://main.eastgoessouth.online/api/live/livedrama/v13.0.0/", "type": "tv", "topic": topic
+            };
+            const e = encryptAES(JSON.stringify(p));
+            const r = await axios.post("http://live.1spbgmu.com/api/live/livedrama/v13.0.0/getLiveByTopic", e, {
+                headers: { "Content-Type": "text/plain", "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 9; SM-S908E Build/TP1A.220624.014)" }, timeout: 25000
+            });
+            const j = JSON.parse(decryptAES(r.data));
+            const arr = Array.isArray(j) ? j : (j.channels || j.live || []);
+            return arr.map(ch => ({
+                type: ch.type || "tv", id_live: ch.id_live || "", name: ch.name || "",
+                url: ch.url || "", agent: ch.agent || "", backup: ch.backup || "",
+                img_url: ch.img_url || "", id_topic: ch.id_topic || topic
+            }));
+        }, generalCache, 300);
+        res.json(data);
+    } catch (e) { res.status(500).json({ error: true, message: e.message }); }
+});
+
+app.get("/stream", async (req, res) => {
+    try {
+        const id = req.query.id_live;
+        if (!id) return res.status(400).json({ error: true, message: "id required" });
+        const ld = await getLiveData(id);
+        if (!ld) return res.status(404).json({ error: true, message: "not found" });
+        const cs = buildCandidates(ld);
+        res.json(cs.map((s, i) => {
+            const inner = s.url.startsWith("{") ? s.url : JSON.stringify({ url: s.url, agent: s.agent || DEFAULT_AGENT, acceptSSL: "1", headers: { "User-Agent": s.agent || DEFAULT_AGENT } });
+            return { result: 0, message: { en: "ok", ar: "تم" }, data: { url: inner, agent: "advanced", name: `سيرفر ${i + 1}` }, name: `سيرفر ${i + 1}` };
+        }));
+    } catch (e) { res.status(500).json({ error: true, message: e.message }); }
+});
+
+app.get('/', (req, res) => res.json([]));
+
+const allTopics = [
+    { id_topic: "hot_now", name_topic: "الأكثر مشاهدة" },
+    { id_topic: "arabic_sport", name_topic: "رياضة" },
+    { id_topic: "ar_1", name_topic: "ترفيه" },
+    { id_topic: "ar_2", name_topic: "أخبار" },
+    { id_topic: "ar_3", name_topic: "أطفال" },
+    { id_topic: "ar_5", name_topic: "وثائقي" },
+    { id_topic: "ar_6", name_topic: "ديني" },
+    { id_topic: "ar_7", name_topic: "أفلام" },
+    { id_topic: "ar_8", name_topic: "موسيقى" },
+    { id_topic: "mbc", name_topic: "MBC" },
+    { id_topic: "rotana", name_topic: "روتانا" },
+    { id_topic: "bein_sport", name_topic: "بي ان سبورت" },
+    { id_topic: "osn", name_topic: "OSN" },
+    { id_topic: "netflix", name_topic: "NETFLIX" }
+];
+app.get("/get-all-topics", (req, res) => res.json(allTopics));
+
+function randPick(a, n) {
+    const s = [...a];
+    let i = s.length, m = i - n, t, j;
+    while (i-- > m && i >= 0) { j = Math.floor((i + 1) * Math.random()); t = s[j]; s[j] = s[i]; s[i] = t; }
+    return s.slice(m);
+}
+function chunk(a, sz) { const r = []; for (let i = 0; i < a.length; i += sz) r.push(a.slice(i, i + sz)); return r; }
+
+app.get("/search", async (req, res) => {
+    try {
+        const q = (req.query.q || "").trim();
+        const all = await cached("srch", async () => {
+            let out = [];
+            for (const b of chunk(allTopics, 5)) {
+                const rs = await Promise.all(b.map(t => cached(`ch_${t.id_topic}`, async () => {
+                    const p = {
+                        "user_id": "_82668_1785761367217_notloggedin.com_dramalive3", "device_id": "e603540e-ed93-47a3-bec6-a15f7f056604",
+                        "device_api": "28", "version_name": "187", "language": "ar", "timezone": "Europe/Istanbul",
+                        "device_type": "phone", "KEY_ACTIVATED_TYPE": "232425", "store": "direct", "isStoreVersion": false,
+                        "isPremium": false, "isCoupon_active": false, "hideAds": false,
+                        "appCount": "{}", "mainServer": "http://main.eastgoessouth.online/api/live/livedrama/v13.0.0/", "type": "tv", "topic": t.id_topic
+                    };
+                    const e = encryptAES(JSON.stringify(p));
+                    const r = await axios.post("http://live.1spbgmu.com/api/live/livedrama/v13.0.0/getLiveByTopic", e, {
+                        headers: { "Content-Type": "text/plain", "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 9; SM-S908E Build/TP1A.220624.014)" }, timeout: 15000
+                    });
+                    const j = JSON.parse(decryptAES(r.data));
+                    const arr = Array.isArray(j) ? j : (j.channels || j.live || []);
+                    return arr.map(ch => ({ id_live: ch.id_live || "", name: ch.name || "", img_url: ch.img_url || "", id_topic: t.id_topic }));
+                }, generalCache, 300).catch(() => [])));
+                out.push(...rs.flat());
+            }
+            return out;
+        }, generalCache, 300);
+        if (!q) return res.json(randPick(all, Math.min(100, all.length)));
+        res.json(all.filter(c => c.name?.toLowerCase().includes(q.toLowerCase())));
+    } catch (e) { res.status(500).json({ error: true, message: e.message }); }
+});
+
+app.get("/mach", async (req, res) => {
+    try {
+        const data = await cached("m", async () => {
+            const p = {
+                "user_id": "_82668_1785761367217_notloggedin.com_dramalive3", "device_id": "e603540e-ed93-47a3-bec6-a15f7f056604",
+                "device_api": "28", "version_name": "187", "language": "ar", "timezone": "Europe/Istanbul", "device_type": "phone",
+                "KEY_ACTIVATED_TYPE": "232425", "store": "direct", "mainServer": "http://main.eastgoessouth.online/api/live/livedrama/v13.0.0/", "type": "tv"
+            };
+            const e = encryptAES(JSON.stringify(p));
+            const r = await axios.post("http://sport.1spbgmu.com/sport/getMatches", e, {
+                headers: { "Content-Type": "text/plain", "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 9; SM-S908E Build/TP1A.220624.014)" }, timeout: 25000, responseType: "arraybuffer"
+            });
+            const j = JSON.parse(decryptAES(Buffer.from(r.data).toString("utf-8")));
+            const arr = Array.isArray(j) ? j : (j.matches || j.data || []);
+            return arr.map(m => ({
+                title: m.title || "", league: m.topic || "", team1: m.firstTeam || "", team2: m.secondtTeam || "",
+                team1_logo: m.firstTeamImage || "", team2_logo: m.secondtTeamImage || "", time: m.date || "",
+                status: (m.date || "").includes("انتهت") ? "انتهت" : "لم تبدأ", score: m.firstTeamScore || "", id_live: m.channel || ""
+            }));
+        }, generalCache, 300);
+        res.json(data);
+    } catch (e) { res.status(500).json({ error: true, message: e.message }); }
+});
+
+app.get("/playlist.m3u", async (req, res) => {
+    try {
+        const proto = req.headers["x-forwarded-proto"] || req.protocol;
+        const srv = `${proto}://${req.get("host")}`;
+        const topics = ["arabic_sport", "bein_sport", "ar_1", "ar_2"];
+        let lines = ["#EXTM3U"];
+        for (const tid of topics) {
+            const tObj = allTopics.find(t => t.id_topic === tid);
+            const grp = tObj?.name_topic || tid;
+            const chs = await cached(`ch_${tid}`, async () => {
+                const p = {
+                    "user_id": "_82668_1785761367217_notloggedin.com_dramalive3", "device_id": "e603540e-ed93-47a3-bec6-a15f7f056604",
+                    "device_api": "28", "version_name": "187", "language": "ar", "timezone": "Europe/Istanbul",
+                    "device_type": "phone", "KEY_ACTIVATED_TYPE": "232425", "store": "direct", "isStoreVersion": false,
+                    "isPremium": false, "isCoupon_active": false, "hideAds": false,
+                    "appCount": "{}", "mainServer": "http://main.eastgoessouth.online/api/live/livedrama/v13.0.0/", "type": "tv", "topic": tid
+                };
+                const e = encryptAES(JSON.stringify(p));
+                const r = await axios.post("http://live.1spbgmu.com/api/live/livedrama/v13.0.0/getLiveByTopic", e, {
+                    headers: { "Content-Type": "text/plain", "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 9; SM-S908E Build/TP1A.220624.014)" }, timeout: 15000
+                });
+                const j = JSON.parse(decryptAES(r.data));
+                return Array.isArray(j) ? j : (j.channels || j.live || []);
+            }, generalCache, 300).catch(() => []);
+            for (const ch of chs) {
+                if (!ch.id_live) continue;
+                lines.push(`#EXTINF:-1 tvg-id="${ch.id_live}" tvg-logo="${ch.img_url || ""}" group-title="${grp}",${ch.name}`);
+                lines.push(`${srv}/play/${ch.id_live}.m3u8`);
+            }
+        }
+        res.setHeader("Content-Type", "audio/x-mpegurl; charset=utf-8");
+        return res.send(lines.join("\n"));
+    } catch (e) { return res.status(500).send("#EXTM3U\n# Error"); }
+});
+
+module.exports = app;
