@@ -6,15 +6,21 @@ const https = require("https");
 
 let puppeteer = null;
 try { puppeteer = require("puppeteer"); console.log("[Puppeteer] ✅"); }
-catch (e) { console.log("[Puppeteer] ⚠️"); }
+catch (e) { console.log("[Puppeteer] ⚠️ not installed"); }
 
 const app = express();
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
+// ==========================================
+// SSL Agent
+// ==========================================
 const SSL_AGENT = new https.Agent({ rejectUnauthorized: false, keepAlive: true });
+
+// ==========================================
+// Caches
+// ==========================================
 const generalCache = new NodeCache({ stdTTL: 120, checkperiod: 30 });
-const liveM3u8Cache = new NodeCache({ stdTTL: 2, checkperiod: 1 });
 const activeRequests = new Map();
 
 async function cached(key, fn, cache, ttl) {
@@ -35,8 +41,12 @@ async function cached(key, fn, cache, ttl) {
     return await p;
 }
 
+// ==========================================
+// AES
+// ==========================================
 const KEY = CryptoJS.enc.Utf8.parse("0123456789abcdef");
 const IV = CryptoJS.enc.Utf8.parse("fedcba9876543210");
+
 function encryptAES(d) {
     const e = CryptoJS.AES.encrypt(d, KEY, { iv: IV, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7 });
     return e.toString() + ":" + CryptoJS.enc.Base64.stringify(IV);
@@ -58,12 +68,15 @@ function parseDataUrl(d, fb) {
         const o = JSON.parse(d);
         const h = o.headers || {};
         if (!h["User-Agent"]) h["User-Agent"] = o.agent || fb || DEFAULT_AGENT;
-        return { url: o.url || "", agent: o.agent || fb || DEFAULT_AGENT, headers: h, drm: o.drm || null, mediatype: o.mediatype || null, iframe: o.iframe || null };
+        return { url: o.url || "", agent: o.agent || fb || DEFAULT_AGENT, headers: h, drm: o.drm || null, mediatype: o.mediatype || null, iframe: o.iframe || null, description: o.description || "" };
     } catch (e) {
-        return { url: d, agent: fb || DEFAULT_AGENT, headers: { ...DEFAULT_HEADERS }, drm: null, mediatype: null, iframe: null };
+        return { url: d, agent: fb || DEFAULT_AGENT, headers: { ...DEFAULT_HEADERS }, drm: null, mediatype: null, iframe: null, description: "" };
     }
 }
 
+// ==========================================
+// sendRequest / resolveRedirect
+// ==========================================
 async function sendRequest(id, url, agent, raw = "", ep = "getLiveByRedirect") {
     const postData = {
         "user_id": "_82668_1785761367217_notloggedin.com_dramalive3", "device_id": "e603540e-ed93-47a3-bec6-a15f7f056604",
@@ -92,7 +105,7 @@ async function resolveRedirect(id, wrapped) {
             baseH = o.headers || {};
             iframe = o.iframe || null;
             if (agent !== "redirect" && agent !== "double_redirect") {
-                return { url: cur, agent, headers: { ...DEFAULT_HEADERS, ...baseH }, drm: o.drm || null, mediatype: o.mediatype || null, iframe };
+                return { url: cur, agent, headers: { ...DEFAULT_HEADERS, ...baseH }, drm: o.drm || null, mediatype: o.mediatype || null, iframe, description: o.description || "" };
             }
         } catch (e) {}
     }
@@ -130,7 +143,9 @@ async function resolveRedirect(id, wrapped) {
     return null;
 }
 
+// ==========================================
 // Puppeteer
+// ==========================================
 let _browser = null, _bp = null;
 async function getBrowser() {
     if (!puppeteer) return null;
@@ -196,6 +211,9 @@ function extractM3u8FromHtml(html, baseUrl) {
     return [...s];
 }
 
+// ==========================================
+// liveData + candidates
+// ==========================================
 async function getLiveData(id) {
     return await cached(`ld_${id}`, async () => {
         const postData = {
@@ -217,25 +235,38 @@ async function getLiveData(id) {
 
 function buildCandidates(ld) {
     const out = [];
-    if (ld.url && ld.url !== "empty") out.push({ url: ld.url, agent: ld.agent || "", idx: 1 });
+    if (ld.url && ld.url !== "empty") {
+        out.push({ url: ld.url, agent: ld.agent || "", idx: 1, description: ld.description || "" });
+    }
     if (ld.backup) {
         for (const p of ld.backup.split("-;-")) {
             const t = p.trim();
             if (!t) continue;
             const sp = t.split("--");
             const u = sp[0]?.trim() || "", a = sp[1]?.trim() || "";
-            if (u && u !== "empty") out.push({ url: u, agent: a, idx: out.length + 1 });
+            if (u && u !== "empty") {
+                let desc = "";
+                const dl = u.match(/description_([^_]+)_/i);
+                if (dl) desc = dl[1];
+                out.push({ url: u, agent: a, idx: out.length + 1, description: desc });
+            }
         }
     }
     return out;
 }
 
+// ==========================================
+// resolveOne
+// ==========================================
 async function resolveOne(id, c, timeout = 8000) {
     try {
         let info;
         if (c.agent === "redirect" || c.agent === "double_redirect") info = await resolveRedirect(id, c.url);
         else info = parseDataUrl(c.url.startsWith("{") ? c.url : JSON.stringify({ url: c.url, agent: c.agent }), c.agent);
         if (!info?.url) return { success: false, error: "redirect failed" };
+
+        // inherit description
+        if (!info.description && c.description) info.description = c.description;
 
         const f = await stealthFetch(info.url, info.headers || DEFAULT_HEADERS, timeout);
         if (f.status !== 200) {
@@ -246,7 +277,7 @@ async function resolveOne(id, c, timeout = 8000) {
                         const rr = await stealthFetch(mu, { ...info.headers, "Referer": info.url }, 10000);
                         if (rr.status === 200) {
                             const tb = Buffer.from(rr.data).toString('utf-8');
-                            if (tb.trim().startsWith('#EXTM3U')) return { success: true, m3u8: tb, finalUrl: mu, headers: { ...info.headers, "Referer": info.url } };
+                            if (tb.trim().startsWith('#EXTM3U')) return { success: true, m3u8: tb, finalUrl: mu, headers: { ...info.headers, "Referer": info.url }, description: info.description };
                         }
                     }
                 }
@@ -267,20 +298,20 @@ async function resolveOne(id, c, timeout = 8000) {
                         const sr = await stealthFetch(sub, { ...info.headers, "Referer": info.url }, 10000);
                         if (sr.status === 200) {
                             const sb = Buffer.from(sr.data).toString('utf-8');
-                            if (sb.trim().startsWith('#EXTM3U')) return { success: true, m3u8: sb, finalUrl: sub, headers: { ...info.headers, "Referer": info.url } };
+                            if (sb.trim().startsWith('#EXTM3U')) return { success: true, m3u8: sb, finalUrl: sub, headers: { ...info.headers, "Referer": info.url }, description: info.description };
                         }
                     }
                     break;
                 }
             }
         }
-        if (isM) return { success: true, m3u8: body, finalUrl: info.url, headers: info.headers };
+        if (isM) return { success: true, m3u8: body, finalUrl: info.url, headers: info.headers, description: info.description };
 
         for (const su of extractM3u8FromHtml(body, info.url)) {
             const rr = await stealthFetch(su, { ...(info.headers || DEFAULT_HEADERS), "Referer": info.url }, 10000);
             if (rr.status === 200) {
                 const tb = Buffer.from(rr.data).toString('utf-8');
-                if (tb.trim().startsWith('#EXTM3U')) return { success: true, m3u8: tb, finalUrl: su, headers: { ...info.headers, "Referer": info.url } };
+                if (tb.trim().startsWith('#EXTM3U')) return { success: true, m3u8: tb, finalUrl: su, headers: { ...info.headers, "Referer": info.url }, description: info.description };
             }
         }
         if (puppeteer) {
@@ -290,7 +321,7 @@ async function resolveOne(id, c, timeout = 8000) {
                     const rr = await stealthFetch(mu, { ...(info.headers || DEFAULT_HEADERS), "Referer": info.url }, 10000);
                     if (rr.status === 200) {
                         const tb = Buffer.from(rr.data).toString('utf-8');
-                        if (tb.trim().startsWith('#EXTM3U')) return { success: true, m3u8: tb, finalUrl: mu, headers: { ...info.headers, "Referer": info.url } };
+                        if (tb.trim().startsWith('#EXTM3U')) return { success: true, m3u8: tb, finalUrl: mu, headers: { ...info.headers, "Referer": info.url }, description: info.description };
                     }
                 }
             }
@@ -299,6 +330,75 @@ async function resolveOne(id, c, timeout = 8000) {
     } catch (e) { return { success: false, error: e.message }; }
 }
 
+// ==========================================
+// detectQuality
+// ==========================================
+function detectQuality(c, measuredBitrate) {
+    const url = (c.url || "").toLowerCase();
+    const desc = ((c.description || "") + " " + (c.desc || "")).toLowerCase().trim();
+    const combined = url + " " + desc;
+
+    if (combined.includes("4k") || combined.includes("2160") || desc === "4k")
+        return { label: "4K",   bw: 15000000, avg: 14000000, res: "3840x2160" };
+    if (/\b1080\b/.test(combined) || desc === "fhd")
+        return { label: "1080", bw: 4000000,  avg: 3500000,  res: "1920x1080" };
+    if (combined.includes("_dl_") || desc === "dl" || desc === "dlw")
+        return { label: "1080", bw: 4000000,  avg: 3500000,  res: "1920x1080" };
+    if (/\b720\b/.test(combined) || desc === "hd")
+        return { label: "720",  bw: 2000000,  avg: 1800000,  res: "1280x720" };
+    if (combined.includes("_sd_") || desc === "sd" || /\b480\b/.test(combined))
+        return { label: "480",  bw: 800000,   avg: 700000,   res: "854x480" };
+    if (/\b360\b/.test(combined))
+        return { label: "360",  bw: 500000,   avg: 450000,   res: "640x360" };
+    if (/\b240\b/.test(combined))
+        return { label: "240",  bw: 300000,   avg: 280000,   res: "426x240" };
+
+    if (measuredBitrate && measuredBitrate > 0) {
+        const b = Math.round(measuredBitrate);
+        const a = Math.round(b * 0.9);
+        if (b >= 8000000) return { label: "4K",   bw: b, avg: a, res: "3840x2160" };
+        if (b >= 3000000) return { label: "1080", bw: b, avg: a, res: "1920x1080" };
+        if (b >= 1500000) return { label: "720",  bw: b, avg: a, res: "1280x720" };
+        if (b >= 700000)  return { label: "480",  bw: b, avg: a, res: "854x480" };
+        if (b >= 400000)  return { label: "360",  bw: b, avg: a, res: "640x360" };
+        return { label: "240", bw: b, avg: a, res: "426x240" };
+    }
+
+    return { label: "Auto", bw: 1500000, avg: 1400000, res: "1280x720" };
+}
+
+async function measureBitrate(m3u8, finalUrl, headers) {
+    try {
+        const lines = m3u8.split('\n');
+        let dur = null, seg = null;
+        for (let i = 0; i < lines.length; i++) {
+            if (lines[i].trim().startsWith('#EXTINF:')) {
+                dur = parseFloat(lines[i].replace('#EXTINF:', '').split(',')[0]);
+                for (let j = i + 1; j < lines.length; j++) {
+                    const s = lines[j].trim();
+                    if (s && !s.startsWith('#')) { seg = s; break; }
+                }
+                if (seg) break;
+            }
+        }
+        if (!seg || !dur || dur === 0) return null;
+        const baseUrl = finalUrl.substring(0, finalUrl.lastIndexOf("/") + 1);
+        const fullUrl = seg.startsWith('http') ? seg : baseUrl + seg;
+        try {
+            const head = await axios.head(fullUrl, {
+                headers: { ...headers, "Accept": "*/*" },
+                httpsAgent: SSL_AGENT, timeout: 3000, validateStatus: () => true
+            });
+            const cl = parseInt(head.headers['content-length'] || '0');
+            if (cl > 0) return Math.round((cl * 8) / dur);
+        } catch (e) {}
+        return null;
+    } catch (e) { return null; }
+}
+
+// ==========================================
+// encodeVariant / decodeVariant
+// ==========================================
 function encodeVariant(v) {
     return Buffer.from(JSON.stringify({ u: v.resolved.finalUrl, h: v.resolved.headers || {} })).toString('base64url');
 }
@@ -307,11 +407,14 @@ function decodeVariant(d) {
     catch (e) { return null; }
 }
 
-// 🎬 MASTER — قائمة موحدة بكل المصادر مع bitrates فريدة
+// ==========================================
+// 🎬 MASTER
+// ==========================================
 app.get("/play/:id.m3u8", async (req, res) => {
     try {
         const id = req.params.id;
-        const cacheKey = `master_v8_${id}`;
+        const strict = req.query.strict === "1";
+        const cacheKey = `master_v9_${id}_${strict ? 'strict' : 'all'}`;
         let variants = generalCache.get(cacheKey);
 
         if (!variants) {
@@ -321,58 +424,62 @@ app.get("/play/:id.m3u8", async (req, res) => {
             const candidates = buildCandidates(ld);
             if (!candidates.length) return res.status(404).type("text/plain").send("#EXTM3U\n# No URLs");
 
-            // حل بالتوازي — timeout صارم للـ Vercel 10s limit
             const results = await Promise.all(candidates.map(async (c) => {
                 const t0 = Date.now();
                 const r = await Promise.race([
                     resolveOne(id, c, 6000),
-                    new Promise(r2 => setTimeout(() => r2({ success: false, error: "timeout" }), 6500))
+                    new Promise(res => setTimeout(() => res({ success: false, error: "timeout" }), 6500))
                 ]);
-                return { c, resolved: r, latency: Date.now() - t0 };
+                let bitrate = null;
+                if (r.success) {
+                    bitrate = await measureBitrate(r.m3u8, r.finalUrl, r.headers || DEFAULT_HEADERS);
+                }
+                return { c, resolved: r, latency: Date.now() - t0, bitrate };
             }));
 
-            // 🎯 كل المصادر (ناجحة + فاشلة) مع bitrates فريدة
-            // الناجحة: bitrate حقيقي + إزاحة صغيرة
-            // الفاشلة: bitrate وهمي عالٍ (ExoPlayer يتجنبها إلا إذا اختارها المستخدم)
-            const success = results.filter(r => r.resolved.success).sort((a, b) => a.latency - b.latency);
-            const failed = results.filter(r => !r.resolved.success);
-
-            const all = [];
-            // الناجحة بترتيب latency
-            success.forEach((v, i) => {
-                all.push({
-                    idx: v.c.idx, resolved: v.resolved, success: true,
-                    displayBw: 800000 + (i * 400000),          // 800K, 1200K, 1600K, 2000K...
-                    displayRes: i === 0 ? "426x240" : i === 1 ? "640x360" : i === 2 ? "854x480" : i === 3 ? "1280x720" : "1920x1080",
-                    label: `سيرفر ${v.c.idx} • ${["منخفضة", "متوسطة", "عالية", "ع.عالية", "4K"][Math.min(i, 4)]}`
-                });
-            });
-            // الفاشلة: bitrates عالية جداً + marks
-            failed.forEach((v, i) => {
-                all.push({
-                    idx: v.c.idx, resolved: null, success: false,
-                    displayBw: 9000000 + (i * 100000),
-                    displayRes: "1920x1080",
-                    label: `سيرفر ${v.c.idx} ⚠️ معطل`,
+            variants = results.map(v => {
+                const quality = detectQuality({ ...v.c, description: v.resolved?.description || v.c.description }, v.bitrate);
+                return {
+                    idx: v.c.idx,
+                    success: v.resolved.success,
+                    resolved: v.resolved.success ? v.resolved : null,
+                    quality,
+                    latency: v.latency,
                     error: v.resolved.error
-                });
+                };
             });
 
-            variants = all;
-            generalCache.set(cacheKey, variants, 60);
+            variants.forEach(v => {
+                if (!v.success) {
+                    v.quality = { label: "⚠️ معطل", bw: 99990000 + v.idx * 1000, avg: 99990000 + v.idx * 1000, res: "426x240" };
+                }
+            });
 
-            console.log(`[play] ${id}: ${success.length} ✅, ${failed.length} ⚠️`);
-            all.forEach(v => console.log(`  ${v.success ? "✅" : "⚠️"} #${v.idx}: ${Math.round(v.displayBw/1000)}K ${v.success ? "" : "(" + v.error + ")"}`));
+            generalCache.set(cacheKey, variants, 60);
+            console.log(`[play] ${id}: ${variants.filter(v => v.success).length} ✅, ${variants.filter(v => !v.success).length} ⚠️`);
+            variants.forEach(v => console.log(`  ${v.success ? "✅" : "⚠️"} #${v.idx} → ${v.quality.label} (${Math.round(v.quality.bw/1000)}K)`));
         }
+
+        const finalVariants = strict ? variants.filter(v => v.success) : variants;
+        if (!finalVariants.length) {
+            return res.status(502).type("text/plain").send("#EXTM3U\n# All sources failed");
+        }
+
+        const working = finalVariants.filter(v => v.success).sort((a, b) => a.quality.bw - b.quality.bw);
+        const broken = finalVariants.filter(v => !v.success).sort((a, b) => a.idx - b.idx);
 
         const proto = req.headers["x-forwarded-proto"] || req.protocol;
         const srv = `${proto}://${req.get("host")}`;
 
-        let master = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-INDEPENDENT-SEGMENTS\n";
-        variants.forEach(v => {
-            const encoded = v.success ? encodeVariant(v) : "";
-            const qs = encoded ? `?d=${encoded}` : "";
-            master += `#EXT-X-STREAM-INF:BANDWIDTH=${v.displayBw},RESOLUTION=${v.displayRes},NAME="${v.label}"\n`;
+        let master = "#EXTM3U\n";
+        master += "#EXT-X-VERSION:3\n";
+        master += "#EXT-X-INDEPENDENT-SEGMENTS\n";
+        master += "#EXT-X-START:TIME-OFFSET=-2.0\n";
+
+        [...working, ...broken].forEach(v => {
+            const enc = v.success ? encodeVariant(v) : "";
+            const qs = enc ? `?d=${enc}` : "";
+            master += `#EXT-X-STREAM-INF:BANDWIDTH=${v.quality.bw},AVERAGE-BANDWIDTH=${v.quality.avg},RESOLUTION=${v.quality.res},NAME="${v.quality.label}"\n`;
             master += `${srv}/play/${id}/v/${v.idx}.m3u8${qs}\n`;
         });
 
@@ -385,7 +492,9 @@ app.get("/play/:id.m3u8", async (req, res) => {
     }
 });
 
-// 🎬 VARIANT — إعادة الحل تلقائياً عند انتهاء التوكن
+// ==========================================
+// 🎬 VARIANT
+// ==========================================
 app.get("/play/:id/v/:idx.m3u8", async (req, res) => {
     try {
         const id = req.params.id;
@@ -394,56 +503,43 @@ app.get("/play/:id/v/:idx.m3u8", async (req, res) => {
 
         let finalUrl = null, headers = DEFAULT_HEADERS;
 
-        // 1) من base64 (سريع)
         if (d) {
             const dec = decodeVariant(d);
             if (dec?.u) { finalUrl = dec.u; headers = dec.h || DEFAULT_HEADERS; }
         }
 
-        // 2) جلب m3u8 (كاش 2 ثانية)
-        const liveKey = `live_${id}_${idx}_${finalUrl ? Buffer.from(finalUrl).toString('base64').slice(0, 15) : "fresh"}`;
-        let m3u8 = liveM3u8Cache.get(liveKey);
-
-        if (!m3u8) {
-            // جرب الجلب من الرابط الحالي
-            if (finalUrl) {
-                const f = await stealthFetch(finalUrl, headers, 8000);
-                if (f.status === 200) {
-                    const body = Buffer.from(f.data).toString('utf-8');
-                    if (body.trim().startsWith('#EXTM3U')) {
-                        m3u8 = body;
-                        liveM3u8Cache.set(liveKey, m3u8, 2);
-                    }
-                }
-            }
-
-            // 3) فشل → أعد حل المصدر من الأصل (توكن جديد)
-            if (!m3u8) {
-                console.log(`[/v/${idx}] stale, re-resolving...`);
-                const ld = await getLiveData(id);
-                if (ld) {
-                    const c = buildCandidates(ld).find(x => x.idx === idx);
-                    if (c) {
-                        const r = await resolveOne(id, c, 8000);
-                        if (r.success) {
-                            finalUrl = r.finalUrl;
-                            headers = r.headers;
-                            m3u8 = r.m3u8;
-                            liveM3u8Cache.set(liveKey, m3u8, 2);
-                        }
-                    }
-                }
-            }
-
-            if (!m3u8) {
-                return res.status(502).type("text/plain").send(
-                    `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:0\n` +
-                    `# المصدر ${idx} غير متاح\n# أعد المحاولة بعد قليل`
-                );
+        let m3u8 = null;
+        if (finalUrl) {
+            const f = await stealthFetch(finalUrl, headers, 8000);
+            if (f.status === 200) {
+                const body = Buffer.from(f.data).toString('utf-8');
+                if (body.trim().startsWith('#EXTM3U')) m3u8 = body;
             }
         }
 
-        // 4) إعادة كتابة القطع والمفاتيح
+        if (!m3u8) {
+            console.log(`[/v/${idx}] refreshing from source...`);
+            const ld = await getLiveData(id);
+            if (ld) {
+                const c = buildCandidates(ld).find(x => x.idx === idx);
+                if (c) {
+                    const r = await resolveOne(id, c, 8000);
+                    if (r.success) {
+                        finalUrl = r.finalUrl;
+                        headers = r.headers;
+                        m3u8 = r.m3u8;
+                    }
+                }
+            }
+        }
+
+        if (!m3u8) {
+            return res.status(502).type("text/plain").send(
+                `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n` +
+                `# المصدر ${idx} غير متاح حالياً — أعد المحاولة`
+            );
+        }
+
         const baseUrl = finalUrl.substring(0, finalUrl.lastIndexOf("/") + 1);
         const referer = headers?.Referer || finalUrl;
         const ua = headers?.["User-Agent"] || DEFAULT_AGENT;
@@ -451,6 +547,7 @@ app.get("/play/:id/v/:idx.m3u8", async (req, res) => {
         const srv = `${proto}://${req.get("host")}`;
 
         let processed = m3u8;
+
         processed = processed.replace(/#EXT-X-KEY:([^,\n]+)(?:,URI="([^"]+)")?/g, (m, _, ku) => {
             if (!ku) return m;
             const full = ku.startsWith("http") ? ku : baseUrl + ku;
@@ -475,7 +572,9 @@ app.get("/play/:id/v/:idx.m3u8", async (req, res) => {
     }
 });
 
+// ==========================================
 // Proxy key
+// ==========================================
 app.get("/proxy/key", async (req, res) => {
     try {
         const r = await axios.get(req.query.url, {
@@ -489,7 +588,9 @@ app.get("/proxy/key", async (req, res) => {
     } catch (e) { res.status(500).send(e.message); }
 });
 
-// Proxy segment — محاولات متعددة لتجاوز حظر Cloudflare
+// ==========================================
+// Proxy segment
+// ==========================================
 app.get("/proxy/segment", async (req, res) => {
     try {
         const url = req.query.url, referer = req.query.referer || "", ua = req.query.ua || DEFAULT_AGENT;
@@ -521,7 +622,9 @@ app.get("/proxy/segment", async (req, res) => {
     } catch (e) { return res.status(500).send(e.message); }
 });
 
-// باقي المسارات كما هي...
+// ==========================================
+// /channels
+// ==========================================
 app.get("/channels", async (req, res) => {
     try {
         const topic = req.query.topic || "arabic_sport";
@@ -549,6 +652,9 @@ app.get("/channels", async (req, res) => {
     } catch (e) { res.status(500).json({ error: true, message: e.message }); }
 });
 
+// ==========================================
+// /stream
+// ==========================================
 app.get("/stream", async (req, res) => {
     try {
         const id = req.query.id_live;
@@ -565,6 +671,9 @@ app.get("/stream", async (req, res) => {
 
 app.get('/', (req, res) => res.json([]));
 
+// ==========================================
+// Topics
+// ==========================================
 const allTopics = [
     { id_topic: "hot_now", name_topic: "الأكثر مشاهدة" },
     { id_topic: "arabic_sport", name_topic: "رياضة" },
@@ -583,9 +692,17 @@ const allTopics = [
 ];
 app.get("/get-all-topics", (req, res) => res.json(allTopics));
 
-function randPick(a, n) { const s = [...a]; let i = s.length, m = i - n, t, j; while (i-- > m && i >= 0) { j = Math.floor((i + 1) * Math.random()); t = s[j]; s[j] = s[i]; s[i] = t; } return s.slice(m); }
+function randPick(a, n) {
+    const s = [...a];
+    let i = s.length, m = i - n, t, j;
+    while (i-- > m && i >= 0) { j = Math.floor((i + 1) * Math.random()); t = s[j]; s[j] = s[i]; s[i] = t; }
+    return s.slice(m);
+}
 function chunk(a, sz) { const r = []; for (let i = 0; i < a.length; i += sz) r.push(a.slice(i, i + sz)); return r; }
 
+// ==========================================
+// /search
+// ==========================================
 app.get("/search", async (req, res) => {
     try {
         const q = (req.query.q || "").trim();
@@ -617,6 +734,9 @@ app.get("/search", async (req, res) => {
     } catch (e) { res.status(500).json({ error: true, message: e.message }); }
 });
 
+// ==========================================
+// /mach
+// ==========================================
 app.get("/mach", async (req, res) => {
     try {
         const data = await cached("m", async () => {
@@ -641,6 +761,9 @@ app.get("/mach", async (req, res) => {
     } catch (e) { res.status(500).json({ error: true, message: e.message }); }
 });
 
+// ==========================================
+// /playlist.m3u
+// ==========================================
 app.get("/playlist.m3u", async (req, res) => {
     try {
         const proto = req.headers["x-forwarded-proto"] || req.protocol;
