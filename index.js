@@ -19,19 +19,23 @@ const SSL_AGENT = new https.Agent({
 });
 
 // ==========================================
-// 🆕 نظام الكاش الذكي (Request Coalescing)
+// 🆕 نظام الكاش الذكي (لا يخزّن null)
 // ==========================================
 const appCache = new NodeCache({ stdTTL: 300, checkperiod: 60 });
 const activeRequests = new Map();
 
 async function fetchWithCache(cacheKey, fetchFunction) {
-    if (appCache.has(cacheKey)) return appCache.get(cacheKey);
+    if (appCache.has(cacheKey)) {
+        const cached = appCache.get(cacheKey);
+        if (cached !== null && cached !== undefined) return cached;
+        appCache.del(cacheKey); // لا تحتفظ بـ null — أعد المحاولة
+    }
     if (activeRequests.has(cacheKey)) return await activeRequests.get(cacheKey);
 
     const requestPromise = (async () => {
         try {
             const data = await fetchFunction();
-            appCache.set(cacheKey, data);
+            if (data !== null && data !== undefined) appCache.set(cacheKey, data);
             return data;
         } catch (error) {
             throw error;
@@ -972,15 +976,14 @@ app.get("/proxy/segment", async (req, res) => {
 });
 
 // ==========================================
-// 🎬 /play — يفحص المحتوى بدل اللاحقة
+// 🎬 /play — يجرّب كل المرشحين (أساسي + احتياطي)
 // ==========================================
 app.get("/play/:id.m3u8", async (req, res) => {
     try {
         const id_live = req.params.id;
-        const cacheKey = `m3u8_resolved_${id_live}`;
 
-        // 1) جلب الرابط النهائي
-        const streamInfo = await fetchWithCache(cacheKey, async () => {
+        // ========== 1) جلب بيانات القناة من API ==========
+        const liveData = await fetchWithCache(`livedata_${id_live}`, async () => {
             const streamsPostData = {
                 "user_id": "_82668_1785761367217_notloggedin.com_dramalive3",
                 "device_id": "e603540e-ed93-47a3-bec6-a15f7f056604",
@@ -1000,97 +1003,170 @@ app.get("/play/:id.m3u8", async (req, res) => {
                 }
             );
             const decrypted = JSON.parse(decryptAES(Buffer.from(streamRes.data).toString("utf-8")));
-            const liveData = decrypted.live || {};
-            if (!liveData.url || liveData.url === "empty") return null;
-            if (liveData.agent === "redirect" || liveData.agent === "double_redirect") {
-                return await resolveRedirectUrl(id_live, liveData.url);
-            }
-            return parseDataUrl(liveData.url, liveData.agent);
+            const data = decrypted.live || null;
+            if (!data) console.error("[/play] API returned no .live for", id_live);
+            return data;
         });
 
-        if (!streamInfo || !streamInfo.url) {
-            return res.status(404).type("text/plain").send("#EXTM3U\n# Stream Not Found (no url resolved)");
-        }
-
-        // 2) جلب المحتوى الأولي (أي لاحقة)
-        let firstRes;
-        try {
-            firstRes = await axios.get(streamInfo.url, {
-                headers: streamInfo.headers || DEFAULT_HEADERS,
-                timeout: 20000, httpsAgent: SSL_AGENT,
-                maxRedirects: 10, validateStatus: () => true,
-                responseType: "arraybuffer", decompress: true
-            });
-        } catch (e) {
-            console.error("[/play] Network fetch failed:", e.message);
-            return res.status(502).type("text/plain").send(
-                `#EXTM3U\n# Network Fetch Failed\n# Message: ${e.message}\n# Code: ${e.code || 'N/A'}\n# URL: ${streamInfo.url}`
+        if (!liveData) {
+            return res.status(404).type("text/plain").send(
+                `#EXTM3U\n# Channel not found in API\n# id_live: ${id_live}`
             );
         }
 
-        if (firstRes.status >= 400) {
-            const body = Buffer.from(firstRes.data || []).toString('utf-8').substring(0, 500);
-            const hint = firstRes.status === 403 ? "IP Blocked / Hotlink / Cloudflare"
-                       : firstRes.status === 404 ? "Expired / Not Found"
-                       : firstRes.status === 401 ? "Missing Token/Referer"
-                       : firstRes.status === 429 ? "Rate-limited" : "Unexpected";
-            return res.status(502).type("text/plain").send(
-                `#EXTM3U\n# HTTP ${firstRes.status}\n# Hint: ${hint}\n# URL: ${streamInfo.url}\n# Body: ${body}`
-            );
+        // ========== 2) بناء قائمة المرشحين (أساسي + احتياطي) ==========
+        const candidates = [];
+        if (liveData.url && liveData.url !== "empty") {
+            candidates.push({ url: liveData.url, agent: liveData.agent || "" });
         }
-
-        let content = Buffer.from(firstRes.data).toString('utf-8');
-        const ct = (firstRes.headers['content-type'] || '').toLowerCase();
-        let actualM3u8Url = streamInfo.url;
-
-        // 3) هل هو m3u8 فعلاً؟ (بغض النظر عن اللاحقة)
-        const isM3u8Content = content.trim().startsWith('#EXTM3U');
-        const isM3u8Type = ct.includes('mpegurl') || ct.includes('m3u8') || ct.includes('x-mpegurl');
-
-        // 4) إذا HTML → نستخرج m3u8 الحقيقي
-        if (!isM3u8Content && !isM3u8Type) {
-            console.log(`[/play] ${streamInfo.url} is not m3u8 (ct=${ct}) → extracting...`);
-            const foundUrl = await extractStreamFromHtml(content, streamInfo.url, streamInfo.headers);
-            if (!foundUrl) {
-                return res.status(502).type("text/plain").send(
-                    `#EXTM3U\n# Could not find m3u8 inside the page\n# URL: ${streamInfo.url}\n# Content-Type: ${ct}\n# Body preview: ${content.substring(0, 400)}`
-                );
+        if (liveData.backup) {
+            const parts = liveData.backup.split("-;-");
+            for (const part of parts) {
+                const trimmed = part.trim();
+                if (!trimmed) continue;
+                const subParts = trimmed.split("--");
+                const linkData = subParts[0]?.trim() || "";
+                const agentData = subParts[1]?.trim() || "";
+                if (linkData && linkData !== "empty") {
+                    candidates.push({ url: linkData, agent: agentData });
+                }
             }
-            actualM3u8Url = foundUrl;
+        }
 
-            // نعيد جلب الـ m3u8 الحقيقي
-            let m3u8Res;
+        if (candidates.length === 0) {
+            return res.status(404).type("text/plain").send(
+                `#EXTM3U\n# No URLs in main or backup\n# liveData keys: ${Object.keys(liveData).join(",")}`
+            );
+        }
+
+        console.log(`[/play] ${id_live}: ${candidates.length} candidate(s)`);
+
+        // ========== 3) جرّب كل مرشح ==========
+        let m3u8Content = null;
+        let finalUrl = null;
+        let finalHeaders = {};
+        const attempts = [];
+
+        for (let i = 0; i < candidates.length; i++) {
+            const c = candidates[i];
+            console.log(`[/play] [${i + 1}/${candidates.length}] agent=${c.agent} url=${c.url.substring(0, 80)}`);
+
             try {
-                m3u8Res = await axios.get(actualM3u8Url, {
-                    headers: { ...streamInfo.headers, "Referer": streamInfo.url },
-                    timeout: 20000, httpsAgent: SSL_AGENT,
-                    maxRedirects: 10, validateStatus: () => true,
-                    responseType: "arraybuffer", decompress: true
-                });
+                // أ) حل المرشح إلى URL نهائي
+                let resolvedInfo = null;
+
+                if (c.agent === "redirect" || c.agent === "double_redirect") {
+                    resolvedInfo = await resolveRedirectUrl(id_live, c.url);
+                } else {
+                    resolvedInfo = parseDataUrl(
+                        c.url.startsWith("{") ? c.url : JSON.stringify({ url: c.url, agent: c.agent }),
+                        c.agent
+                    );
+                }
+
+                if (!resolvedInfo || !resolvedInfo.url) {
+                    attempts.push({ i: i + 1, url: c.url.substring(0, 80), error: "resolution empty" });
+                    continue;
+                }
+
+                // ب) جلب المحتوى
+                let urlToFetch = resolvedInfo.url;
+                let headersToUse = resolvedInfo.headers || DEFAULT_HEADERS;
+
+                let fetched;
+                try {
+                    fetched = await axios.get(urlToFetch, {
+                        headers: headersToUse,
+                        timeout: 20000,
+                        httpsAgent: SSL_AGENT,
+                        maxRedirects: 10,
+                        validateStatus: () => true,
+                        responseType: "arraybuffer",
+                        decompress: true
+                    });
+                } catch (fetchErr) {
+                    attempts.push({ i: i + 1, url: urlToFetch.substring(0, 80), error: "network: " + fetchErr.message });
+                    continue;
+                }
+
+                if (fetched.status >= 400) {
+                    attempts.push({ i: i + 1, url: urlToFetch.substring(0, 80), error: `HTTP ${fetched.status}` });
+                    continue;
+                }
+
+                let content = Buffer.from(fetched.data).toString('utf-8');
+                const ct = (fetched.headers['content-type'] || '').toLowerCase();
+                const isM3u8 = content.trim().startsWith('#EXTM3U') ||
+                               ct.includes('mpegurl') || ct.includes('m3u8') || ct.includes('x-mpegurl');
+
+                // ج) إذا HTML → استخرج m3u8
+                if (!isM3u8) {
+                    console.log(`[/play]   not m3u8 (ct=${ct}), extracting...`);
+                    const foundUrl = await extractStreamFromHtml(content, urlToFetch, headersToUse);
+                    if (!foundUrl) {
+                        attempts.push({ i: i + 1, url: urlToFetch.substring(0, 80), error: `no m3u8 in HTML (ct=${ct})` });
+                        continue;
+                    }
+                    console.log(`[/play]   ✅ extracted: ${foundUrl.substring(0, 100)}`);
+
+                    let extracted;
+                    try {
+                        extracted = await axios.get(foundUrl, {
+                            headers: { ...headersToUse, "Referer": urlToFetch },
+                            timeout: 20000, httpsAgent: SSL_AGENT,
+                            maxRedirects: 10, validateStatus: () => true,
+                            responseType: "arraybuffer", decompress: true
+                        });
+                    } catch (exErr) {
+                        attempts.push({ i: i + 1, url: foundUrl.substring(0, 80), error: "extracted network: " + exErr.message });
+                        continue;
+                    }
+
+                    if (extracted.status >= 400) {
+                        attempts.push({ i: i + 1, url: foundUrl.substring(0, 80), error: `extracted HTTP ${extracted.status}` });
+                        continue;
+                    }
+
+                    content = Buffer.from(extracted.data).toString('utf-8');
+                    if (!content.trim().startsWith('#EXTM3U')) {
+                        attempts.push({ i: i + 1, url: foundUrl.substring(0, 80), error: "extracted not m3u8" });
+                        continue;
+                    }
+
+                    urlToFetch = foundUrl;
+                    headersToUse = { ...headersToUse, "Referer": urlToFetch };
+                }
+
+                // ✅ نجح
+                m3u8Content = content;
+                finalUrl = urlToFetch;
+                finalHeaders = headersToUse;
+                console.log(`[/play] ✅ Candidate ${i + 1} succeeded`);
+                break;
+
             } catch (e) {
-                return res.status(502).type("text/plain").send(
-                    `#EXTM3U\n# Failed to fetch extracted m3u8\n# URL: ${actualM3u8Url}\n# Message: ${e.message}`
-                );
+                attempts.push({ i: i + 1, url: c.url.substring(0, 80), error: e.message });
             }
-            content = Buffer.from(m3u8Res.data).toString('utf-8');
-            if (!content.trim().startsWith('#EXTM3U')) {
-                return res.status(502).type("text/plain").send(
-                    `#EXTM3U\n# Extracted URL is not m3u8\n# URL: ${actualM3u8Url}\n# Content: ${content.substring(0, 300)}`
-                );
-            }
-            console.log(`[/play] ✅ Extracted m3u8: ${actualM3u8Url}`);
         }
 
-        // 5) معالجة m3u8 — نمرر المفاتيح والقطع عبر proxy
-        const baseUrl = actualM3u8Url.substring(0, actualM3u8Url.lastIndexOf("/") + 1);
-        const referer = streamInfo.headers?.Referer || actualM3u8Url;
-        const userAgent = streamInfo.headers?.["User-Agent"] || DEFAULT_AGENT;
+        // ========== 4) كل المرشحين فشلوا ==========
+        if (!m3u8Content) {
+            const summary = attempts.map(a => `# [${a.i}] ${a.url} → ${a.error}`).join("\n");
+            return res.status(502).type("text/plain").send(
+                `#EXTM3U\n# All ${candidates.length} candidate(s) failed\n${summary}`
+            );
+        }
+
+        // ========== 5) تحويل m3u8 (تمرير المفاتيح والقطع عبر proxy) ==========
+        const baseUrl = finalUrl.substring(0, finalUrl.lastIndexOf("/") + 1);
+        const referer = finalHeaders.Referer || finalUrl;
+        const userAgent = finalHeaders["User-Agent"] || DEFAULT_AGENT;
         const protocol = req.headers["x-forwarded-proto"] || req.protocol;
         const host = req.get("host");
         const serverBase = `${protocol}://${host}`;
 
-        // إعادة كتابة المفاتيح
-        content = content.replace(
+        // المفاتيح
+        m3u8Content = m3u8Content.replace(
             /#EXT-X-KEY:([^,\n]+)(?:,URI="([^"]+)")?/g,
             (match, method, keyUrl) => {
                 if (!keyUrl) return match;
@@ -1100,8 +1176,8 @@ app.get("/play/:id.m3u8", async (req, res) => {
             }
         );
 
-        // إعادة كتابة القطع (تمر عبر proxy للحفاظ على الهيدرات)
-        content = content.split("\n").map(line => {
+        // القطع
+        m3u8Content = m3u8Content.split("\n").map(line => {
             const trimmed = line.trim();
             if (trimmed && !trimmed.startsWith("#")) {
                 const fullUrl = trimmed.startsWith("http") ? trimmed : baseUrl + trimmed;
@@ -1112,12 +1188,12 @@ app.get("/play/:id.m3u8", async (req, res) => {
 
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
         res.setHeader("Access-Control-Allow-Origin", "*");
-        return res.send(content);
+        return res.send(m3u8Content);
 
     } catch (error) {
         console.error("[/play] Outer error:", error.message);
         return res.status(500).type("text/plain").send(
-            `#EXTM3U\n# Unexpected Error\n# Message: ${error.message}\n# Code: ${error.code || 'N/A'}\n# URL: ${error.config?.url || 'N/A'}`
+            `#EXTM3U\n# Unexpected Error: ${error.message}`
         );
     }
 });
