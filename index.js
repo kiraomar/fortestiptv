@@ -19,19 +19,14 @@ const SSL_AGENT = new https.Agent({
 });
 
 // ==========================================
-// 🆕 إعداد نظام الكاش الذكي (Request Coalescing)
+// 🆕 نظام الكاش الذكي (Request Coalescing)
 // ==========================================
 const appCache = new NodeCache({ stdTTL: 300, checkperiod: 60 });
 const activeRequests = new Map();
 
 async function fetchWithCache(cacheKey, fetchFunction) {
-    if (appCache.has(cacheKey)) {
-        return appCache.get(cacheKey);
-    }
-
-    if (activeRequests.has(cacheKey)) {
-        return await activeRequests.get(cacheKey);
-    }
+    if (appCache.has(cacheKey)) return appCache.get(cacheKey);
+    if (activeRequests.has(cacheKey)) return await activeRequests.get(cacheKey);
 
     const requestPromise = (async () => {
         try {
@@ -46,18 +41,18 @@ async function fetchWithCache(cacheKey, fetchFunction) {
     })();
 
     activeRequests.set(cacheKey, requestPromise);
-
     return await requestPromise;
 }
 
+// ==========================================
+// 🔐 تشفير / فك تشفير AES
+// ==========================================
 const KEY = CryptoJS.enc.Utf8.parse("0123456789abcdef");
 const IV = CryptoJS.enc.Utf8.parse("fedcba9876543210");
 
 function encryptAES(data) {
     const encrypted = CryptoJS.AES.encrypt(data, KEY, {
-        iv: IV,
-        mode: CryptoJS.mode.CBC,
-        padding: CryptoJS.pad.Pkcs7
+        iv: IV, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7
     });
     return encrypted.toString() + ":" + CryptoJS.enc.Base64.stringify(IV);
 }
@@ -69,12 +64,14 @@ function decryptAES(encryptedText) {
     const ivBase64 = encryptedText.substring(lastColon + 1);
     const decrypted = CryptoJS.AES.decrypt(encryptedData, KEY, {
         iv: CryptoJS.enc.Base64.parse(ivBase64),
-        mode: CryptoJS.mode.CBC,
-        padding: CryptoJS.pad.Pkcs7
+        mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7
     });
     return decrypted.toString(CryptoJS.enc.Utf8);
 }
 
+// ==========================================
+// 🔗 تحويل الروابط الوهمية
+// ==========================================
 function convertFakeUrlToRealUrl(fakeUrl, channelId) {
     const match = fakeUrl.match(/\.LS\.V2(.+?)\/s$/);
     if (!match) return fakeUrl;
@@ -103,12 +100,8 @@ function parseDataUrl(dataUrl, fallbackAgent) {
         const streamUrl = obj.url || "";
         const agent = obj.agent || fallbackAgent || DEFAULT_AGENT;
         const mediatype = obj.mediatype || (streamUrl.includes(".mpd") ? "dash" : streamUrl.includes(".m3u8") ? "hls" : null);
-
         const headers = obj.headers || {};
-        if (!headers["User-Agent"] && !headers["user-agent"]) {
-            headers["User-Agent"] = agent;
-        }
-
+        if (!headers["User-Agent"] && !headers["user-agent"]) headers["User-Agent"] = agent;
         return {
             url: streamUrl, agent: agent, headers: headers, drm: obj.drm || null,
             mediatype: mediatype, iframe: obj.iframe || null, acceptSSL: obj.acceptSSL || null
@@ -124,22 +117,24 @@ function parseDataUrl(dataUrl, fallbackAgent) {
 function createServerObject(serverName, url, agent, headers, drm, mediatype) {
     return {
         server_name: serverName, url: url || "", agent: agent || DEFAULT_AGENT,
-        drm: drm || null, headers: (headers && Object.keys(headers).length > 0) ? headers : { ...DEFAULT_HEADERS }, mediatype: mediatype || null
+        drm: drm || null,
+        headers: (headers && Object.keys(headers).length > 0) ? headers : { ...DEFAULT_HEADERS },
+        mediatype: mediatype || null
     };
 }
 
+// ==========================================
+// 🔍 جلب وسيط (تجاوز SSL)
+// ==========================================
 async function fetchIntermediateUrl(url, headers = {}, agent = null) {
     try {
         const requestHeaders = {
-            "User-Agent": agent || DEFAULT_AGENT, "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9", "Connection": "keep-alive", ...headers
+            "User-Agent": agent || DEFAULT_AGENT, "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9", "Connection": "keep-alive", ...headers
         };
-
         const response = await axios.get(url, {
-            headers: requestHeaders,
-            timeout: 15000,
-            maxRedirects: 10,
-            httpsAgent: SSL_AGENT,   // 🆕 تجاوز فحص SSL
-            validateStatus: s => s < 500
+            headers: requestHeaders, timeout: 15000, maxRedirects: 10,
+            httpsAgent: SSL_AGENT, validateStatus: s => s < 500
         });
         const html = typeof response.data === "string" ? response.data : JSON.stringify(response.data);
 
@@ -160,11 +155,13 @@ async function fetchIntermediateUrl(url, headers = {}, agent = null) {
                 try { const d = Buffer.from(b64[1], 'base64').toString('utf-8'); if (d.startsWith("http")) streamUrl = d; } catch(e) {}
             }
         }
-
         return streamUrl ? { success: true, url: streamUrl, agent: agent || DEFAULT_AGENT, headers: headers || {}, mediatype: streamUrl.includes(".mpd") ? "dash" : "hls" } : { success: false };
     } catch (e) { return { success: false, error: e.message }; }
 }
 
+// ==========================================
+// 📡 إرسال طلبات redirect
+// ==========================================
 async function sendRequest(channelId, urlData, agent, encryptedRawData = "", endpoint = "getLiveByRedirect") {
     const postData = {
         "user_id": "_82668_1785761367217_notloggedin.com_dramalive3", "device_id": "e603540e-ed93-47a3-bec6-a15f7f056604",
@@ -175,14 +172,11 @@ async function sendRequest(channelId, urlData, agent, encryptedRawData = "", end
         "mainServer": "http://main.eastgoessouth.online/api/live/livedrama/v13.0.0/",
         "id": channelId, "url": urlData, "agent": agent, "raw_data": encryptedRawData
     };
-
     const encryptedBody = encryptAES(JSON.stringify(postData));
-
     const response = await axios.post(`http://redirect.1spbgmu.com/redirect/${endpoint}`, encryptedBody, {
         headers: { "Content-Type": "text/plain", "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 9; SM-S908E Build/TP1A.220624.014)", "Host": "redirect.1spbgmu.com", "Connection": "Keep-Alive", "Accept-Encoding": "gzip" },
         timeout: 15000, responseType: "arraybuffer"
     });
-
     const encryptedResponse = Buffer.from(response.data).toString("utf-8");
     const decryptedResponse = decryptAES(encryptedResponse);
     return { encrypted_response: encryptedResponse, decrypted_response: JSON.parse(decryptedResponse) };
@@ -196,13 +190,10 @@ async function resolveRedirectUrl(channelId, fakeUrl) {
         maxSteps--;
         let urlToSend = currentUrl;
         if (currentUrl.includes(".LS.V2") && currentUrl.endsWith("/s")) { urlToSend = convertFakeUrlToRealUrl(currentUrl, channelId); }
-
         let endpoint = (currentAgent === "double_redirect") ? "getLiveByDoubleRedirect" : "getLiveByRedirect";
         const result = await sendRequest(channelId, urlToSend, currentAgent, encryptedRawData, endpoint);
         const data = result.decrypted_response.data;
-
         if (!data || !data.url) return null;
-
         const newAgent = data.agent || "stop";
         const parsed = parseDataUrl(data.url, null);
         lastParsedData = parsed;
@@ -235,13 +226,11 @@ async function resolveRedirectUrl(channelId, fakeUrl) {
             }
             break;
         }
-
         if (newAgent === "redirect" || newAgent === "double_redirect") {
             currentUrl = data.url; currentAgent = newAgent; encryptedRawData = ""; continue;
         }
         break;
     }
-
     if (lastParsedData && lastParsedData.url && lastParsedData.url.startsWith("http")) { return lastParsedData; }
     return null;
 }
@@ -262,7 +251,6 @@ async function processServer(id_live, serverName, urlData, agentData) {
             else { return createServerObject(serverName + "", parsed.url, parsed.agent, parsed.headers, parsed.drm, parsed.mediatype); }
         } else { return createServerObject(serverName, parsed.url, parsed.agent, parsed.headers, parsed.drm, parsed.mediatype); }
     }
-
     const isRedirect = (agentData === "redirect");
     if (isRedirect) {
         const resolved = await resolveRedirectUrl(id_live, urlData);
@@ -274,13 +262,77 @@ async function processServer(id_live, serverName, urlData, agentData) {
 }
 
 // ==========================================
+// 🔍 استخراج m3u8 من HTML (يتجاهل اللاحقة المتخفية)
+// ==========================================
+async function extractStreamFromHtml(html, baseUrl, headers = {}) {
+    const candidates = new Set();
+
+    // 1) أي رابط بـ .m3u8 ظاهر
+    for (const m of html.matchAll(/(https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*)/gi)) {
+        candidates.add(m[1]);
+    }
+
+    // 2) روابط في إعدادات JS/JSON (كل الصيغ الشائعة)
+    const configPatterns = [
+        /(?:url|source|file|src|stream|playlist|hls|video)\s*[:=]\s*["']([^"']+)["']/gi,
+        /["'](https?:\/\/[^\s"'<>]+\.(?:png|jpg|jpeg|gif|webp|php|html|ts|txt))[^\s"'<>]*["']/gi,
+        /["'](https?:\/\/[^\s"'<>]*\/(?:live|stream|hls|play|m3u|index|manifest)[^\s"'<>]*)["']/gi
+    ];
+    for (const pat of configPatterns) {
+        for (const m of html.matchAll(pat)) {
+            let u = m[1] || m[0];
+            try { u = new URL(u, baseUrl).href; } catch (e) { continue; }
+            candidates.add(u);
+        }
+    }
+
+    // 3) روابط base64 مختومة
+    for (const m of html.matchAll(/atob\s*\(\s*['"]([A-Za-z0-9+/=]{20,})['"]\s*\)/g)) {
+        try {
+            const decoded = Buffer.from(m[1], 'base64').toString('utf-8');
+            if (decoded.startsWith('http')) candidates.add(decoded);
+        } catch (e) {}
+    }
+
+    const skip = ['.css', '.js', '.woff', '.ttf', '.svg', '.ico', '.webmanifest', 'googleapis', 'gstatic'];
+
+    // 4) نجرب كل رابط ونفحص محتواه
+    for (const url of candidates) {
+        const low = url.toLowerCase();
+        if (skip.some(s => low.includes(s))) continue;
+        if (url === baseUrl) continue;
+
+        try {
+            const testRes = await axios.get(url, {
+                headers: { ...headers, "Referer": baseUrl, "Accept": "*/*", "Origin": new URL(baseUrl).origin },
+                httpsAgent: SSL_AGENT, timeout: 5000,
+                validateStatus: () => true, responseType: 'arraybuffer',
+                maxRedirects: 5, decompress: true
+            });
+            if (testRes.status !== 200) continue;
+
+            const ct = (testRes.headers['content-type'] || '').toLowerCase();
+            if (ct.includes('mpegurl') || ct.includes('m3u8') || ct.includes('x-mpegurl')) {
+                console.log('[Extractor] ✅ m3u8 via Content-Type:', url);
+                return url;
+            }
+            const text = Buffer.from(testRes.data).toString('utf-8').trim().substring(0, 200);
+            if (text.startsWith('#EXTM3U')) {
+                console.log('[Extractor] ✅ m3u8 via content:', url);
+                return url;
+            }
+        } catch (e) { continue; }
+    }
+    return null;
+}
+
+// ==========================================
 // 1. مسار جلب القنوات
 // ==========================================
 app.get("/channels", async (req, res) => {
     try {
         const topic = req.query.topic || "arabic_sport";
         const cacheKey = `channels_${topic}`;
-
         const data = await fetchWithCache(cacheKey, async () => {
             const postData = {
                 "user_id": "_82668_1785761367217_notloggedin.com_dramalive3", "device_id": "e603540e-ed93-47a3-bec6-a15f7f056604",
@@ -303,14 +355,12 @@ app.get("/channels", async (req, res) => {
                 img_url: ch.img_url || "", id_topic: ch.id_topic || topic
             }));
         });
-
         res.json(data);
     } catch (error) { res.status(500).json({ error: true, message: error.message }); }
 });
 
 async function getOrFetchStreams(id_live, baseUrl) {
     const cacheKey = `stream_full_${id_live}`;
-
     return fetchWithCache(cacheKey, async () => {
         const postData = {
             "user_id": "_82668_1785761367217_notloggedin.com_dramalive3", "device_id": "e603540e-ed93-47a3-bec6-a15f7f056604",
@@ -321,13 +371,11 @@ async function getOrFetchStreams(id_live, baseUrl) {
             "mainServer": "http://main.eastgoessouth.online/api/live/livedrama/v13.0.0/",
             "type": "tv", "id_live": id_live, "id": id_live, "live_id": id_live, "channel_id": id_live
         };
-
         const encryptedBody = encryptAES(JSON.stringify(postData));
         const response = await axios.post("http://live.1spbgmu.com/api/live/livedrama/v13.0.0/getLiveAllStreamsById", encryptedBody, {
             headers: { "Content-Type": "text/plain", "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 9; SM-S908E Build/TP1A.220624.014)", "Host": "live.1spbgmu.com", "Connection": "Keep-Alive" },
             timeout: 15000, responseType: "arraybuffer"
         });
-
         const decryptedResponse = decryptAES(Buffer.from(response.data).toString("utf-8"));
         const rawJson = JSON.parse(decryptedResponse);
         const liveData = rawJson.live || {};
@@ -345,7 +393,6 @@ async function getOrFetchStreams(id_live, baseUrl) {
                 if (linkData && linkData !== "empty") rawStreams.push({ url: linkData, agent: agentData });
             }
         }
-
         let allServerResults = [];
         for (const item of rawStreams) {
             if (item.agent === "redirect") {
@@ -359,16 +406,13 @@ async function getOrFetchStreams(id_live, baseUrl) {
                         "mainServer": "http://main.eastgoessouth.online/api/live/livedrama/v13.0.0/",
                         "id": id_live, "url": item.url, "agent": "redirect"
                     };
-
                     const encryptedRedirectBody = encryptAES(JSON.stringify(redirectPayload));
                     const redirectRes = await axios.post("http://redirect.1spbgmu.com/redirect/getLiveByRedirect", encryptedRedirectBody, {
                         headers: { "Content-Type": "text/plain", "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 9; SM-S908E Build/TP1A.220624.014)", "Host": "redirect.1spbgmu.com", "Connection": "Keep-Alive" },
                         timeout: 15000, responseType: "arraybuffer"
                     });
-
                     const decryptedStr = decryptAES(Buffer.from(redirectRes.data).toString("utf-8"));
                     const parsedRedirect = JSON.parse(decryptedStr);
-
                     if (parsedRedirect && parsedRedirect.data && parsedRedirect.data.agent === "double_redirect") {
                         const originalUrlString = parsedRedirect.data.url;
                         parsedRedirect.original_raw_url = originalUrlString;
@@ -398,9 +442,7 @@ app.get("/stream", async (req, res) => {
     try {
         const id_live = req.query.id_live;
         if (!id_live) return res.status(400).json({ error: true, message: "يرجى إرسال id_live" });
-
         const cacheKey = `stream_full_array_${id_live}`;
-
         const data = await fetchWithCache(cacheKey, async () => {
             const postData = {
                 "user_id": "_82668_1785761367217_notloggedin.com_dramalive3", "device_id": "e603540e-ed93-47a3-bec6-a15f7f056604",
@@ -411,13 +453,11 @@ app.get("/stream", async (req, res) => {
                 "mainServer": "http://main.eastgoessouth.online/api/live/livedrama/v13.0.0/",
                 "type": "tv", "id_live": id_live, "id": id_live, "live_id": id_live, "channel_id": id_live
             };
-
             const encryptedBody = encryptAES(JSON.stringify(postData));
             const response = await axios.post("http://live.1spbgmu.com/api/live/livedrama/v13.0.0/getLiveAllStreamsById", encryptedBody, {
                 headers: { "Content-Type": "text/plain", "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 9; SM-S908E Build/TP1A.220624.014)", "Host": "live.1spbgmu.com", "Connection": "Keep-Alive" },
                 timeout: 15000, responseType: "arraybuffer"
             });
-
             const decryptedResponse = decryptAES(Buffer.from(response.data).toString("utf-8"));
             const rawJson = JSON.parse(decryptedResponse);
             const liveData = rawJson.live || {};
@@ -435,16 +475,13 @@ app.get("/stream", async (req, res) => {
                     if (linkData && linkData !== "empty") rawStreams.push({ url: linkData, agent: agentData });
                 }
             }
-
             let finalStreamsArray = [];
             let serverCounter = 1;
-
             for (const item of rawStreams) {
                 let serverPayload = null;
                 if (item.agent === "redirect" || item.agent === "double_redirect") {
                     try {
                         let currentAgent = item.agent; let currentUrl = item.url; let rawData = "";
-
                         if (currentAgent === "redirect") {
                             const redirectPayload = {
                                 "user_id": "_82668_1785761367217_notloggedin.com_dramalive3", "device_id": "e603540e-ed93-47a3-bec6-a15f7f056604",
@@ -455,20 +492,17 @@ app.get("/stream", async (req, res) => {
                                 "mainServer": "http://main.eastgoessouth.online/api/live/livedrama/v13.0.0/",
                                 "id": id_live, "url": currentUrl, "agent": "redirect"
                             };
-
                             const encryptedRedirectBody = encryptAES(JSON.stringify(redirectPayload));
                             const redirectRes = await axios.post("http://redirect.1spbgmu.com/redirect/getLiveByRedirect", encryptedRedirectBody, {
                                 headers: { "Content-Type": "text/plain", "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 9; SM-S908E Build/TP1A.220624.014)", "Host": "redirect.1spbgmu.com", "Connection": "Keep-Alive" },
                                 timeout: 15000, responseType: "arraybuffer"
                             });
-
                             const decryptedStr = decryptAES(Buffer.from(redirectRes.data).toString("utf-8"));
                             serverPayload = JSON.parse(decryptedStr);
                             if (serverPayload && serverPayload.data && serverPayload.data.agent === "double_redirect") {
                                 currentAgent = "double_redirect"; currentUrl = serverPayload.data.url;
                             }
                         }
-
                         if (currentAgent === "double_redirect") {
                             try {
                                 let parsedObj = JSON.parse(currentUrl);
@@ -481,7 +515,6 @@ app.get("/stream", async (req, res) => {
                                     rawData = typeof resHtml.data === 'string' ? resHtml.data : JSON.stringify(resHtml.data);
                                 } catch (err) {}
                             }
-
                             const doubleRedirectPayload = {
                                 "user_id": "_82668_1785761367217_notloggedin.com_dramalive3", "device_id": "e603540e-ed93-47a3-bec6-a15f7f056604",
                                 "device_api": "28", "version_name": "187", "language": "ar", "timezone": "Europe/Istanbul",
@@ -491,13 +524,11 @@ app.get("/stream", async (req, res) => {
                                 "mainServer": "http://main.eastgoessouth.online/api/live/livedrama/v13.0.0/",
                                 "id": id_live, "url": currentUrl, "agent": "double_redirect", "raw_data": rawData
                             };
-
                             const encryptedDoubleBody = encryptAES(JSON.stringify(doubleRedirectPayload));
                             const doubleRes = await axios.post("http://redirect.1spbgmu.com/redirect/getLiveByDoubleRedirect", encryptedDoubleBody, {
                                 headers: { "Content-Type": "application/json; charset=utf-8", "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 9; SM-S908E Build/TP1A.220624.014)", "Host": "redirect.1spbgmu.com", "Connection": "Keep-Alive", "Accept-Encoding": "gzip" },
                                 timeout: 15000, responseType: "arraybuffer"
                             });
-
                             const decryptedDoubleStr = decryptAES(Buffer.from(doubleRes.data).toString("utf-8"));
                             serverPayload = JSON.parse(decryptedDoubleStr);
                         }
@@ -509,7 +540,6 @@ app.get("/stream", async (req, res) => {
                     }
                     serverPayload = { "result": 0, "message": { "en": "operation succeeded", "ar": "تمت العملية بنجاح" }, "data": { "url": innerUrlString, "agent": "advanced" } };
                 }
-
                 if (serverPayload) {
                     serverPayload.name = `سيرفر ${serverCounter}`;
                     if(serverPayload.data) { serverPayload.data.name = `سيرفر ${serverCounter}`; }
@@ -519,22 +549,15 @@ app.get("/stream", async (req, res) => {
             }
             return finalStreamsArray;
         });
-
         res.json(data);
     } catch (error) { res.status(500).json({ error: true, message: error.message }); }
 });
 
-
-// إضافة مسار الدومين الأساسي ليعرض مصفوفة فارغة
-app.get('/', (req, res) => {
-  res.json([]);
-});
-
+app.get('/', (req, res) => { res.json([]); });
 
 // ==========================================
-// 🔍 مسار البحث عن القنوات
+// 🔍 مسار البحث
 // ==========================================
-
 function getRandomChannels(arr, num) {
     const shuffled = [...arr];
     let i = arr.length;
@@ -551,9 +574,7 @@ function getRandomChannels(arr, num) {
 
 function chunkArray(array, size) {
     const result = [];
-    for (let i = 0; i < array.length; i += size) {
-        result.push(array.slice(i, i + size));
-    }
+    for (let i = 0; i < array.length; i += size) result.push(array.slice(i, i + size));
     return result;
 }
 
@@ -561,17 +582,13 @@ app.get("/search", async (req, res) => {
     try {
         const query = req.query.q ? req.query.q.trim() : "";
         const cacheKey = `search_all_channels`;
-
         const allChannels = await fetchWithCache(cacheKey, async () => {
             let aggregatedChannels = [];
-
             const batches = chunkArray(allTopics, 5);
-
             for (const batch of batches) {
                 const batchPromises = batch.map(topicObj => {
                     const topic = topicObj.id_topic;
                     const topicCacheKey = `channels_${topic}`;
-
                     return fetchWithCache(topicCacheKey, async () => {
                         const postData = {
                             "user_id": "_82668_1785761367217_notloggedin.com_dramalive3",
@@ -583,45 +600,32 @@ app.get("/search", async (req, res) => {
                             "mainServer": "http://main.eastgoessouth.online/api/live/livedrama/v13.0.0/",
                             "type": "tv", "topic": topic
                         };
-
                         const encryptedBody = encryptAES(JSON.stringify(postData));
                         const response = await axios.post("http://live.1spbgmu.com/api/live/livedrama/v13.0.0/getLiveByTopic", encryptedBody, {
                             headers: { "Content-Type": "text/plain", "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 9; SM-S908E Build/TP1A.220624.014)", "Host": "live.1spbgmu.com", "Connection": "Keep-Alive" },
                             timeout: 15000
                         });
-
                         const jsonResponse = JSON.parse(decryptAES(response.data));
                         let rawChannels = Array.isArray(jsonResponse) ? jsonResponse : (jsonResponse.channels || jsonResponse.live || []);
-
                         return rawChannels.map(ch => ({
                             type: ch.type || "tv", id_live: ch.id_live || "", name: ch.name || "",
                             url: ch.url || "", agent: ch.agent || "", backup: ch.backup || "",
                             img_url: ch.img_url || "", id_topic: ch.id_topic || topic
                         }));
-                    }).catch(err => {
-                        return [];
-                    });
+                    }).catch(err => []);
                 });
-
                 const batchResults = await Promise.all(batchPromises);
                 aggregatedChannels.push(...batchResults.flat());
             }
-
             return aggregatedChannels;
         });
-
         if (!query) {
             const random100 = getRandomChannels(allChannels, Math.min(100, allChannels.length));
             return res.json(random100);
         }
-
         const lowerQuery = query.toLowerCase();
-        const searchResults = allChannels.filter(ch =>
-            ch.name && ch.name.toLowerCase().includes(lowerQuery)
-        );
-
+        const searchResults = allChannels.filter(ch => ch.name && ch.name.toLowerCase().includes(lowerQuery));
         res.json(searchResults);
-
     } catch (error) {
         res.status(500).json({ error: true, message: "حدث خطأ أثناء البحث: " + error.message });
     }
@@ -631,9 +635,7 @@ app.post("/get-redirect-data", async (req, res) => {
     try {
         const id_live = req.body.id_live; let url = req.body.url; const agent = req.body.agent || "redirect";
         if (!id_live) return res.status(400).json({ error: true, message: "يرجى إرسال id_live في الـ Body" });
-
         const cacheKey = `redirect_post_${id_live}_${url || 'nourl'}`;
-
         const data = await fetchWithCache(cacheKey, async () => {
             if (!url) {
                 const streamsPostData = {
@@ -642,31 +644,24 @@ app.post("/get-redirect-data", async (req, res) => {
                     "KEY_ACTIVATED_TYPE": "232425", "store": "direct", "mainServer": "http://main.eastgoessouth.online/api/live/livedrama/v13.0.0/",
                     "type": "tv", "id_live": id_live, "id": id_live, "live_id": id_live, "channel_id": id_live
                 };
-
                 const encryptedStreamBody = encryptAES(JSON.stringify(streamsPostData));
                 const streamRes = await axios.post("http://live.1spbgmu.com/api/live/livedrama/v13.0.0/getLiveAllStreamsById", encryptedStreamBody, {
                     headers: { "Content-Type": "text/plain", "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 9; SM-S908E Build/TP1A.220624.014)", "Host": "live.1spbgmu.com", "Connection": "Keep-Alive" },
                     responseType: "arraybuffer", timeout: 15000
                 });
-
                 const decryptedStreamRes = decryptAES(Buffer.from(streamRes.data).toString("utf-8"));
                 const streamJson = JSON.parse(decryptedStreamRes);
                 url = streamJson.live?.url;
                 if (!url || url === "empty") throw new Error("لم يتم العثور على رابط أساسي لهذه القناة لإرساله");
             }
-
             let result = await sendRequest(id_live, url, agent, "", "getLiveByRedirect");
             let responseData = result.decrypted_response;
             let returnedUrl = responseData?.data?.url || "";
-
             let isDirectStream = false; let actualUrlObj = {}; let actualUrl = returnedUrl; let actualHeaders = {};
             try { actualUrlObj = JSON.parse(returnedUrl); actualUrl = actualUrlObj.url || returnedUrl; actualHeaders = actualUrlObj.headers || {}; } catch(e) {}
-
             const isGateway = actualUrl.includes("token.") || actualUrl.includes("?url=") || actualUrl.includes(".LS.V2");
             const hasStreamExt = actualUrl.includes(".m3u8") || actualUrl.includes(".mpd");
-
             if (hasStreamExt && !isGateway && returnedUrl !== "1") isDirectStream = true;
-
             if (!isDirectStream && returnedUrl !== "1") {
                 let rawData = "";
                 if (actualUrl.includes("token.easybroadcast.io")) {
@@ -677,12 +672,10 @@ app.post("/get-redirect-data", async (req, res) => {
                         } else if (typeof tokenRes.data === 'string') { rawData = tokenRes.data; }
                     } catch (err) {}
                 } else if (result.encrypted_response) { rawData = result.encrypted_response.trim(); }
-
                 result = await sendRequest(id_live, returnedUrl, "double_redirect", rawData, "getLiveByDoubleRedirect");
             }
             return result.decrypted_response;
         });
-
         res.json(data);
     } catch (error) { res.status(error.message.includes("لم يتم العثور") ? 404 : 500).json({ error: true, message: error.message }); }
 });
@@ -691,9 +684,7 @@ app.get("/get-redirect-data", async (req, res) => {
     try {
         const id_live = req.query.id_live;
         if (!id_live) return res.status(400).json({ error: true, message: "يرجى إرسال id_live في الرابط" });
-
         const cacheKey = `redirect_get_${id_live}`;
-
         const data = await fetchWithCache(cacheKey, async () => {
             const streamsPostData = {
                 "user_id": "_82668_1785761367217_notloggedin.com_dramalive3", "device_id": "e603540e-ed93-47a3-bec6-a15f7f056604",
@@ -701,31 +692,23 @@ app.get("/get-redirect-data", async (req, res) => {
                 "KEY_ACTIVATED_TYPE": "232425", "store": "direct", "mainServer": "http://main.eastgoessouth.online/api/live/livedrama/v13.0.0/",
                 "type": "tv", "id_live": id_live, "id": id_live, "live_id": id_live, "channel_id": id_live
             };
-
             const encryptedStreamBody = encryptAES(JSON.stringify(streamsPostData));
             const streamRes = await axios.post("http://live.1spbgmu.com/api/live/livedrama/v13.0.0/getLiveAllStreamsById", encryptedStreamBody, {
                 headers: { "Content-Type": "text/plain", "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 9; SM-S908E Build/TP1A.220624.014)", "Host": "live.1spbgmu.com", "Connection": "Keep-Alive" },
                 responseType: "arraybuffer", timeout: 15000
             });
-
             const decryptedStreamRes = decryptAES(Buffer.from(streamRes.data).toString("utf-8"));
             const streamJson = JSON.parse(decryptedStreamRes);
             const url = streamJson.live?.url;
-
             if (!url || url === "empty") throw new Error("لم يتم العثور على رابط أساسي لهذه القناة");
-
             let result = await sendRequest(id_live, url, "redirect", "", "getLiveByRedirect");
             let responseData = result.decrypted_response;
             let returnedUrl = responseData?.data?.url || "";
-
             let isDirectStream = false; let actualUrlObj = {}; let actualUrl = returnedUrl; let actualHeaders = {};
             try { actualUrlObj = JSON.parse(returnedUrl); actualUrl = actualUrlObj.url || returnedUrl; actualHeaders = actualUrlObj.headers || {}; } catch(e) {}
-
             const isGateway = actualUrl.includes("token.") || actualUrl.includes("?url=") || actualUrl.includes(".LS.V2");
             const hasStreamExt = actualUrl.includes(".m3u8") || actualUrl.includes(".mpd");
-
             if (hasStreamExt && !isGateway && returnedUrl !== "1") isDirectStream = true;
-
             if (!isDirectStream && returnedUrl !== "1") {
                 let rawData = "";
                 if (actualUrl.includes("token.easybroadcast.io")) {
@@ -736,12 +719,10 @@ app.get("/get-redirect-data", async (req, res) => {
                         } else if (typeof tokenRes.data === 'string') { rawData = tokenRes.data; }
                     } catch (err) {}
                 } else if (result.encrypted_response) { rawData = result.encrypted_response.trim(); }
-
                 result = await sendRequest(id_live, returnedUrl, "double_redirect", rawData, "getLiveByDoubleRedirect");
             }
             return result.decrypted_response;
         });
-
         res.json(data);
     } catch (error) { res.status(error.message.includes("لم يتم العثور") ? 404 : 500).json({ error: true, message: error.message }); }
 });
@@ -750,34 +731,27 @@ app.get("/live_id/:id", async (req, res) => {
     try {
         const id_live = req.params.id;
         if (!id_live) return res.status(400).json({ error: true, message: "يرجى إرسال id في الرابط" });
-
         const cacheKey = `smart_live_${id_live}`;
-
         const data = await fetchWithCache(cacheKey, async () => {
 const localBaseUrl = `http://localhost:${PORT}/yacintv`;
             try {
                 const redirectResponse = await axios.get(`${localBaseUrl}/get-redirect-data?id_live=${id_live}`);
                 const redirectData = redirectResponse.data;
                 const returnedUrl = redirectData?.data?.url || "";
-
                 if (returnedUrl && returnedUrl !== "1" && returnedUrl !== "empty") { return redirectData; }
             } catch (err) {}
-
             const streamResponse = await axios.get(`${localBaseUrl}/stream?id_live=${id_live}`);
             const streamData = streamResponse.data;
             let hasValidStreams = false;
             if (streamData && Array.isArray(streamData.streams)) {
                 hasValidStreams = streamData.streams.some(server => server.url && server.url.trim() !== "");
             }
-
             if (hasValidStreams) { return streamData; }
-
             try {
                 const lastResponse = await axios.get(`${localBaseUrl}/last/${id_live}`);
                 return lastResponse.data;
             } catch (lastErr) { return streamData; }
         });
-
         res.json(data);
     } catch (error) { res.status(500).json({ error: true, message: "حدث خطأ أثناء معالجة المسار الذكي: " + error.message }); }
 });
@@ -786,9 +760,7 @@ app.get("/last/:id_live", async (req, res) => {
     try {
         const id_live = req.params.id_live;
         if (!id_live) return res.status(400).json({ error: true, message: "يرجى إرسال id_live في المسار" });
-
         const cacheKey = `last_${id_live}`;
-
         const data = await fetchWithCache(cacheKey, async () => {
             const streamsPostData = {
                 "user_id": "_82668_1785761367217_notloggedin.com_dramalive3", "device_id": "e603540e-ed93-47a3-bec6-a15f7f056604",
@@ -796,23 +768,18 @@ app.get("/last/:id_live", async (req, res) => {
                 "KEY_ACTIVATED_TYPE": "232425", "store": "direct", "mainServer": "http://main.eastgoessouth.online/api/live/livedrama/v13.0.0/",
                 "type": "tv", "id_live": id_live, "id": id_live, "live_id": id_live, "channel_id": id_live
             };
-
             const encryptedStreamBody = encryptAES(JSON.stringify(streamsPostData));
             const streamRes = await axios.post("http://live.1spbgmu.com/api/live/livedrama/v13.0.0/getLiveAllStreamsById", encryptedStreamBody, {
                 headers: { "Content-Type": "text/plain", "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 9; SM-S908E Build/TP1A.220624.014)", "Host": "live.1spbgmu.com", "Connection": "Keep-Alive" },
                 responseType: "arraybuffer", timeout: 15000
             });
-
             const decryptedStreamRes = decryptAES(Buffer.from(streamRes.data).toString("utf-8"));
             const streamJson = JSON.parse(decryptedStreamRes);
             const liveData = streamJson.live || {};
             const url = liveData.url;
-
             if (!url || url === "empty") throw new Error("لم يتم العثور على رابط أساسي لهذه القناة");
-
             const redirectResult = await sendRequest(id_live, url, "redirect", "", "getLiveByRedirect");
             let redirectData = redirectResult.decrypted_response;
-
             if (redirectData && redirectData.data && redirectData.data.agent === "double_redirect") {
                 const currentUrl = redirectData.data.url;
                 let rawData = "";
@@ -830,20 +797,16 @@ app.get("/last/:id_live", async (req, res) => {
                 const doubleResult = await sendRequest(id_live, currentUrl, "double_redirect", rawData, "getLiveByDoubleRedirect");
                 redirectData = doubleResult.decrypted_response;
             }
-
             let urlVal = "";
             if (redirectData && redirectData.data && redirectData.data.url) urlVal = redirectData.data.url.trim();
-
             if (urlVal !== "1" && urlVal !== "" && urlVal !== "empty") { return redirectData; }
             else {
                 let parsedStreams = [];
                 const mainUrl = liveData.url || ""; const mainAgent = liveData.agent || "";
-
                 if (mainUrl && mainUrl !== "empty") {
                     const server = await processServer(id_live, "السيرفر الأساسي", mainUrl, mainAgent);
                     parsedStreams.push(server);
                 }
-
                 const backupStr = liveData.backup || "";
                 if (backupStr) {
                     const backupParts = backupStr.split("-;-");
@@ -858,11 +821,9 @@ app.get("/last/:id_live", async (req, res) => {
                         parsedStreams.push(server);
                     }
                 }
-
                 return { id_live: liveData.id_live || id_live, name: liveData.name || "", img_url: liveData.img_url || "", streams: parsedStreams };
             }
         });
-
         res.json(data);
     } catch (error) { res.status(error.message.includes("لم يتم العثور") ? 404 : 500).json({ error: true, message: error.message }); }
 });
@@ -870,7 +831,6 @@ app.get("/last/:id_live", async (req, res) => {
 app.get("/mach", async (req, res) => {
     try {
         const cacheKey = `matches_data`;
-
         const data = await fetchWithCache(cacheKey, async () => {
             const postData = {
                 "user_id": "_82668_1785761367217_notloggedin.com_dramalive3", "device_id": "e603540e-ed93-47a3-bec6-a15f7f056604",
@@ -878,31 +838,24 @@ app.get("/mach", async (req, res) => {
                 "KEY_ACTIVATED_TYPE": "232425", "store": "direct", "mainServer": "http://main.eastgoessouth.online/api/live/livedrama/v13.0.0/",
                 "type": "tv"
             };
-
             const encryptedBody = encryptAES(JSON.stringify(postData));
             const response = await axios.post("http://sport.1spbgmu.com/sport/getMatches", encryptedBody, {
                 headers: { "Content-Type": "text/plain", "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 9; SM-S908E Build/TP1A.220624.014)", "Host": "sport.1spbgmu.com", "Connection": "Keep-Alive" },
                 timeout: 30000, responseType: "arraybuffer"
             });
-
             const encryptedResponse = Buffer.from(response.data).toString("utf-8");
             const decryptedResponse = decryptAES(encryptedResponse);
             const jsonResponse = JSON.parse(decryptedResponse);
-
             let rawMatches = Array.isArray(jsonResponse) ? jsonResponse : (jsonResponse.matches || jsonResponse.data || []);
-
             return rawMatches.map(match => {
                 let matchTime = ""; let matchStatus = "لم تبدأ"; let dateVal = match.date || "";
-
                 if (dateVal.includes("انتهت")) { matchStatus = "انتهت"; matchTime = "انتهت"; }
                 else {
                     const timeMatch = dateVal.match(/\d{2}:\d{2}/);
                     if (timeMatch) matchTime = timeMatch[0]; else matchTime = dateVal;
                 }
-
                 let finalScore = "";
                 if (match.firstTeamScore && match.firstTeamScore !== "-") finalScore = match.firstTeamScore;
-
                 return {
                     title: match.title || "", league: match.topic || "", team1: match.firstTeam || "", team2: match.secondtTeam || "",
                     team1_logo: match.firstTeamImage || "", team2_logo: match.secondtTeamImage || "", time: matchTime,
@@ -910,7 +863,6 @@ app.get("/mach", async (req, res) => {
                 };
             });
         });
-
         res.json(data);
     } catch (error) { res.status(500).json({ error: true, message: error.message }); }
 });
@@ -983,14 +935,51 @@ const allTopics = [
 app.get("/get-all-topics", (req, res) => { res.json(allTopics); });
 
 // ==========================================
-// 🎬 1. مسار تشغيل القناة كـ M3U8 مباشر (مع تجاوز SSL وإظهار الخطأ الحقيقي)
+// 🔑 Proxy للمفتاح (يمرر Referer + UA)
+// ==========================================
+app.get("/proxy/key", async (req, res) => {
+    try {
+        const keyUrl = req.query.url;
+        const referer = req.query.referer || "";
+        const ua = req.query.ua || DEFAULT_AGENT;
+        const keyRes = await axios.get(keyUrl, {
+            headers: { "Referer": referer, "User-Agent": ua, "Accept": "*/*" },
+            httpsAgent: SSL_AGENT, responseType: "arraybuffer", timeout: 15000
+        });
+        res.set("Content-Type", "application/octet-stream");
+        res.set("Access-Control-Allow-Origin", "*");
+        return res.send(keyRes.data);
+    } catch (e) { return res.status(500).send("key fetch failed: " + e.message); }
+});
+
+// ==========================================
+// 📦 Proxy للقطع (يعمل مع أي لاحقة: .ts / .png / بدون)
+// ==========================================
+app.get("/proxy/segment", async (req, res) => {
+    try {
+        const segUrl = req.query.url;
+        const referer = req.query.referer || "";
+        const ua = req.query.ua || DEFAULT_AGENT;
+        const segRes = await axios.get(segUrl, {
+            headers: { "Referer": referer, "User-Agent": ua, "Accept": "*/*" },
+            httpsAgent: SSL_AGENT, responseType: "arraybuffer", timeout: 20000
+        });
+        const ct = segRes.headers['content-type'] || 'video/mp2t';
+        res.set("Content-Type", ct);
+        res.set("Access-Control-Allow-Origin", "*");
+        return res.send(segRes.data);
+    } catch (e) { return res.status(500).send("segment fetch failed: " + e.message); }
+});
+
+// ==========================================
+// 🎬 /play — يفحص المحتوى بدل اللاحقة
 // ==========================================
 app.get("/play/:id.m3u8", async (req, res) => {
     try {
         const id_live = req.params.id;
         const cacheKey = `m3u8_resolved_${id_live}`;
 
-        // ========== 1) جلب الرابط النهائي عبر سلسلة الـ redirect ==========
+        // 1) جلب الرابط النهائي
         const streamInfo = await fetchWithCache(cacheKey, async () => {
             const streamsPostData = {
                 "user_id": "_82668_1785761367217_notloggedin.com_dramalive3",
@@ -999,182 +988,153 @@ app.get("/play/:id.m3u8", async (req, res) => {
                 "timezone": "Europe/Istanbul", "device_type": "phone",
                 "KEY_ACTIVATED_TYPE": "232425", "store": "direct",
                 "mainServer": "http://main.eastgoessouth.online/api/live/livedrama/v13.0.0/",
-                "type": "tv", "id_live": id_live, "id": id_live,
-                "live_id": id_live, "channel_id": id_live
+                "type": "tv", "id_live": id_live, "id": id_live, "live_id": id_live, "channel_id": id_live
             };
-
             const encryptedBody = encryptAES(JSON.stringify(streamsPostData));
             const streamRes = await axios.post(
                 "http://live.1spbgmu.com/api/live/livedrama/v13.0.0/getLiveAllStreamsById",
                 encryptedBody,
                 {
-                    headers: {
-                        "Content-Type": "text/plain",
-                        "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 9; SM-S908E Build/TP1A.220624.014)"
-                    },
-                    httpsAgent: SSL_AGENT,
-                    responseType: "arraybuffer",
-                    timeout: 15000
+                    headers: { "Content-Type": "text/plain", "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 9; SM-S908E Build/TP1A.220624.014)" },
+                    httpsAgent: SSL_AGENT, responseType: "arraybuffer", timeout: 15000
                 }
             );
-
             const decrypted = JSON.parse(decryptAES(Buffer.from(streamRes.data).toString("utf-8")));
             const liveData = decrypted.live || {};
             if (!liveData.url || liveData.url === "empty") return null;
-
             if (liveData.agent === "redirect" || liveData.agent === "double_redirect") {
                 return await resolveRedirectUrl(id_live, liveData.url);
-            } else {
-                return parseDataUrl(liveData.url, liveData.agent);
             }
+            return parseDataUrl(liveData.url, liveData.agent);
         });
 
         if (!streamInfo || !streamInfo.url) {
-            return res.status(404).type("text/plain")
-                .send("#EXTM3U\n# Stream Not Found (no url resolved)");
+            return res.status(404).type("text/plain").send("#EXTM3U\n# Stream Not Found (no url resolved)");
         }
 
-        // ========== 2) جلب M3U8 مع تجاوز SSL والتقاط كل الحالات ==========
-        let m3u8Response;
+        // 2) جلب المحتوى الأولي (أي لاحقة)
+        let firstRes;
         try {
-            m3u8Response = await axios.get(streamInfo.url, {
+            firstRes = await axios.get(streamInfo.url, {
                 headers: streamInfo.headers || DEFAULT_HEADERS,
-                timeout: 20000,
-                httpsAgent: SSL_AGENT,       // 🆕 تجاوز الشهادة
-                maxRedirects: 10,
-                validateStatus: () => true,  // 🆕 لا يرمي استثناء - يلتقط الكود
-                responseType: "text",
-                decompress: true
+                timeout: 20000, httpsAgent: SSL_AGENT,
+                maxRedirects: 10, validateStatus: () => true,
+                responseType: "arraybuffer", decompress: true
             });
-        } catch (fetchErr) {
-            // فشل شبكي (DNS / timeout / اتصال مرفوض)
-            console.error("[/play] Network fetch failed:", {
-                stage: "network_fetch",
-                message: fetchErr.message,
-                code: fetchErr.code || "N/A",
-                url: streamInfo.url,
-                headers_sent: streamInfo.headers || DEFAULT_HEADERS
-            });
+        } catch (e) {
+            console.error("[/play] Network fetch failed:", e.message);
             return res.status(502).type("text/plain").send(
-                `#EXTM3U\n# Network Fetch Failed\n` +
-                `# Message: ${fetchErr.message}\n` +
-                `# Code: ${fetchErr.code || 'N/A'}\n` +
-                `# URL: ${streamInfo.url}`
+                `#EXTM3U\n# Network Fetch Failed\n# Message: ${e.message}\n# Code: ${e.code || 'N/A'}\n# URL: ${streamInfo.url}`
             );
         }
 
-        // ========== 3) لو رجع كود HTTP غير 2xx → نطبع السبب الحقيقي ==========
-        if (m3u8Response.status >= 400) {
-            const rawBody = m3u8Response.data;
-            const bodyPreview = (typeof rawBody === "string"
-                ? rawBody
-                : JSON.stringify(rawBody) || "").substring(0, 600);
-
-            const headersObj = m3u8Response.headers || {};
-            const serverHint =
-                m3u8Response.status === 403
-                    ? "⛔ 403 = IP Blocked / Hotlink Protection / Cloudflare Challenge"
-                    : m3u8Response.status === 404
-                    ? "⛔ 404 = الرابط انتهت صلاحيته أو غير موجود"
-                    : m3u8Response.status === 401
-                    ? "⛔ 401 = يطلب تفويض (Token/Referer ناقص)"
-                    : m3u8Response.status === 429
-                    ? "⛔ 429 = Rate-limited"
-                    : "⚠️ كود غير متوقع";
-
-            console.error("[/play] HTTP error from upstream:", {
-                status: m3u8Response.status,
-                statusText: m3u8Response.statusText,
-                url: streamInfo.url,
-                hint: serverHint,
-                body: bodyPreview,
-                headers: headersObj
-            });
-
+        if (firstRes.status >= 400) {
+            const body = Buffer.from(firstRes.data || []).toString('utf-8').substring(0, 500);
+            const hint = firstRes.status === 403 ? "IP Blocked / Hotlink / Cloudflare"
+                       : firstRes.status === 404 ? "Expired / Not Found"
+                       : firstRes.status === 401 ? "Missing Token/Referer"
+                       : firstRes.status === 429 ? "Rate-limited" : "Unexpected";
             return res.status(502).type("text/plain").send(
-                `#EXTM3U\n` +
-                `# HTTP ${m3u8Response.status} ${m3u8Response.statusText}\n` +
-                `# Hint: ${serverHint}\n` +
-                `# URL: ${streamInfo.url}\n` +
-                `# Server: ${headersObj['server'] || 'N/A'}\n` +
-                `# CF-Ray: ${headersObj['cf-ray'] || 'N/A'}\n` +
-                `# Content-Type: ${headersObj['content-type'] || 'N/A'}\n` +
-                `# Body: ${bodyPreview}`
+                `#EXTM3U\n# HTTP ${firstRes.status}\n# Hint: ${hint}\n# URL: ${streamInfo.url}\n# Body: ${body}`
             );
         }
 
-        // ========== 4) نجاح: نعالج محتوى M3U8 ==========
-        let m3u8Content = m3u8Response.data;
+        let content = Buffer.from(firstRes.data).toString('utf-8');
+        const ct = (firstRes.headers['content-type'] || '').toLowerCase();
+        let actualM3u8Url = streamInfo.url;
 
-        // لو السيرفر رجّع HTML بدل M3U8 (شائع عند الحظر)
-        if (typeof m3u8Content === "string" &&
-            !m3u8Content.trim().startsWith("#EXTM3U") &&
-            m3u8Content.includes("<html")) {
-            return res.status(502).type("text/plain").send(
-                `#EXTM3U\n# Upstream returned HTML (not M3U8) — likely a block page\n` +
-                `# URL: ${streamInfo.url}\n` +
-                `# Body: ${m3u8Content.substring(0, 600)}`
-            );
+        // 3) هل هو m3u8 فعلاً؟ (بغض النظر عن اللاحقة)
+        const isM3u8Content = content.trim().startsWith('#EXTM3U');
+        const isM3u8Type = ct.includes('mpegurl') || ct.includes('m3u8') || ct.includes('x-mpegurl');
+
+        // 4) إذا HTML → نستخرج m3u8 الحقيقي
+        if (!isM3u8Content && !isM3u8Type) {
+            console.log(`[/play] ${streamInfo.url} is not m3u8 (ct=${ct}) → extracting...`);
+            const foundUrl = await extractStreamFromHtml(content, streamInfo.url, streamInfo.headers);
+            if (!foundUrl) {
+                return res.status(502).type("text/plain").send(
+                    `#EXTM3U\n# Could not find m3u8 inside the page\n# URL: ${streamInfo.url}\n# Content-Type: ${ct}\n# Body preview: ${content.substring(0, 400)}`
+                );
+            }
+            actualM3u8Url = foundUrl;
+
+            // نعيد جلب الـ m3u8 الحقيقي
+            let m3u8Res;
+            try {
+                m3u8Res = await axios.get(actualM3u8Url, {
+                    headers: { ...streamInfo.headers, "Referer": streamInfo.url },
+                    timeout: 20000, httpsAgent: SSL_AGENT,
+                    maxRedirects: 10, validateStatus: () => true,
+                    responseType: "arraybuffer", decompress: true
+                });
+            } catch (e) {
+                return res.status(502).type("text/plain").send(
+                    `#EXTM3U\n# Failed to fetch extracted m3u8\n# URL: ${actualM3u8Url}\n# Message: ${e.message}`
+                );
+            }
+            content = Buffer.from(m3u8Res.data).toString('utf-8');
+            if (!content.trim().startsWith('#EXTM3U')) {
+                return res.status(502).type("text/plain").send(
+                    `#EXTM3U\n# Extracted URL is not m3u8\n# URL: ${actualM3u8Url}\n# Content: ${content.substring(0, 300)}`
+                );
+            }
+            console.log(`[/play] ✅ Extracted m3u8: ${actualM3u8Url}`);
         }
 
-        const baseUrl = streamInfo.url.substring(0, streamInfo.url.lastIndexOf("/") + 1);
-        m3u8Content = m3u8Content.split("\n").map(line => {
+        // 5) معالجة m3u8 — نمرر المفاتيح والقطع عبر proxy
+        const baseUrl = actualM3u8Url.substring(0, actualM3u8Url.lastIndexOf("/") + 1);
+        const referer = streamInfo.headers?.Referer || actualM3u8Url;
+        const userAgent = streamInfo.headers?.["User-Agent"] || DEFAULT_AGENT;
+        const protocol = req.headers["x-forwarded-proto"] || req.protocol;
+        const host = req.get("host");
+        const serverBase = `${protocol}://${host}`;
+
+        // إعادة كتابة المفاتيح
+        content = content.replace(
+            /#EXT-X-KEY:([^,\n]+)(?:,URI="([^"]+)")?/g,
+            (match, method, keyUrl) => {
+                if (!keyUrl) return match;
+                const fullKeyUrl = keyUrl.startsWith("http") ? keyUrl : baseUrl + keyUrl;
+                const proxyKeyUrl = `${serverBase}/proxy/key?url=${encodeURIComponent(fullKeyUrl)}&referer=${encodeURIComponent(referer)}&ua=${encodeURIComponent(userAgent)}`;
+                return match.replace(keyUrl, proxyKeyUrl);
+            }
+        );
+
+        // إعادة كتابة القطع (تمر عبر proxy للحفاظ على الهيدرات)
+        content = content.split("\n").map(line => {
             const trimmed = line.trim();
-            if (trimmed && !trimmed.startsWith("#") && !trimmed.startsWith("http")) {
-                return baseUrl + trimmed;
+            if (trimmed && !trimmed.startsWith("#")) {
+                const fullUrl = trimmed.startsWith("http") ? trimmed : baseUrl + trimmed;
+                return `${serverBase}/proxy/segment?url=${encodeURIComponent(fullUrl)}&referer=${encodeURIComponent(referer)}&ua=${encodeURIComponent(userAgent)}`;
             }
             return line;
         }).join("\n");
 
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
         res.setHeader("Access-Control-Allow-Origin", "*");
-        return res.send(m3u8Content);
+        return res.send(content);
 
     } catch (error) {
-        // ========== 5) خطأ غير متوقع: نطبع كل شيء مفيد ==========
-        const status = error.response?.status || "N/A";
-        const statusText = error.response?.statusText || "";
-        const errBody = error.response?.data
-            ? (typeof error.response.data === "string"
-                ? error.response.data
-                : JSON.stringify(error.response.data)).substring(0, 600)
-            : "N/A";
-
-        console.error("[/play] Outer error:", {
-            message: error.message,
-            code: error.code,
-            status, statusText,
-            url: error.config?.url,
-            body: errBody
-        });
-
+        console.error("[/play] Outer error:", error.message);
         return res.status(500).type("text/plain").send(
-            `#EXTM3U\n# Unexpected Error\n` +
-            `# Message: ${error.message}\n` +
-            `# Code: ${error.code || 'N/A'}\n` +
-            `# HTTP Status: ${status} ${statusText}\n` +
-            `# URL: ${error.config?.url || 'N/A'}\n` +
-            `# Body: ${errBody}`
+            `#EXTM3U\n# Unexpected Error\n# Message: ${error.message}\n# Code: ${error.code || 'N/A'}\n# URL: ${error.config?.url || 'N/A'}`
         );
     }
 });
 
 // ==========================================
-// 📋 2. مسار توليد ملف M3U كامل لكل القنوات
+// 📋 /playlist.m3u
 // ==========================================
 app.get("/playlist.m3u", async (req, res) => {
     try {
         const protocol = req.headers["x-forwarded-proto"] || req.protocol;
         const host = req.get("host");
         const serverBase = `${protocol}://${host}`;
-
         const selectedTopics = ["arabic_sport", "bein_sport", "shahid", "mbc", "rotana", "osn", "ar_1", "ar_2", "ar_3"];
         let m3uLines = ["#EXTM3U"];
-
         for (const topicId of selectedTopics) {
             const topicObj = allTopics.find(t => t.id_topic === topicId);
             const groupName = topicObj ? topicObj.name_topic : topicId;
-
             const channels = await fetchWithCache(`channels_${topicId}`, async () => {
                 const postData = {
                     "user_id": "_82668_1785761367217_notloggedin.com_dramalive3",
@@ -1193,20 +1153,17 @@ app.get("/playlist.m3u", async (req, res) => {
                 const jsonRes = JSON.parse(decryptAES(response.data));
                 return Array.isArray(jsonRes) ? jsonRes : (jsonRes.channels || jsonRes.live || []);
             }).catch(() => []);
-
             for (const ch of channels) {
                 if (!ch.id_live) continue;
                 m3uLines.push(`#EXTINF:-1 tvg-id="${ch.id_live}" tvg-logo="${ch.img_url || ""}" group-title="${groupName}",${ch.name}`);
                 m3uLines.push(`${serverBase}/play/${ch.id_live}.m3u8`);
             }
         }
-
         res.setHeader("Content-Type", "audio/x-mpegurl; charset=utf-8");
         return res.send(m3uLines.join("\n"));
     } catch (error) {
         return res.status(500).send("#EXTM3U\n# Error generating playlist");
     }
 });
-
 
 module.exports = app;
