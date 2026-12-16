@@ -398,46 +398,15 @@ const LADDER = [
 app.get("/play/:id.m3u8", async (req, res) => {
     try {
         const id_live = req.params.id;
-        const cacheKey = `master_${id_live}`;
-        let state = masterCache.get(cacheKey);
-
-        if (!state) {
-            const ld = await getLiveData(id_live);
-            if (!ld) return res.status(404).type("text/plain").send("#EXTM3U\n# Channel not found");
-
-            const candidates = buildCandidates(ld);
-            if (!candidates.length) return res.status(404).type("text/plain").send("#EXTM3U\n# No URLs");
-
-            // لا نفحص المصادر أو نرتبها حسب السرعة عند إنشاء القائمة.
-            // نعرضها بترتيب API الأصلي: المصدر 1 أولاً ثم بقية المصادر كخيارات.
-            const variants = candidates.map((c, i) => ({
-                idx: c.idx,
-                quality: LADDER[Math.min(i, LADDER.length - 1)]
-            }));
-
-            state = { variants };
-            masterCache.set(cacheKey, state, 60);
-            console.log(`[play] ${id_live}: listed ${variants.length} sources in original order`);
-        }
-
         const proto = req.headers["x-forwarded-proto"] || req.protocol;
         const srv = `${proto}://${req.get("host")}`;
-
-        let master = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-START:TIME-OFFSET=-2.0\n";
-
-        if (!state.variants.length) {
-            master += `#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,NAME="جرب المصدر 1"\n${srv}/play/${id_live}/v/1.m3u8\n`;
-        } else {
-            state.variants.forEach(v => {
-                master += `#EXT-X-STREAM-INF:BANDWIDTH=${v.quality.bw},AVERAGE-BANDWIDTH=${v.quality.avg},RESOLUTION=${v.quality.res},NAME="المصدر ${v.idx}"\n`;
-                master += `${srv}/play/${id_live}/v/${v.idx}.m3u8\n`;
-            });
-        }
-
-        res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
         res.setHeader("Access-Control-Allow-Origin", "*");
-        res.setHeader("Cache-Control", "public, max-age=60");
-        return res.send(master);
+        res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+        res.setHeader("Pragma", "no-cache");
+        res.setHeader("Expires", "0");
+        // تجاوز master playlist كلياً: أرسل المشغل مباشرةً إلى قائمة المصدر الأول.
+        // تبقى المصادر الأخرى متاحة يدوياً عبر /play/:id/v/:idx.m3u8.
+        return res.redirect(302, `${srv}/play/${encodeURIComponent(id_live)}/v/1.m3u8`);
     } catch (e) {
         return res.status(500).type("text/plain").send(`#EXTM3U\n# Error: ${e.message}`);
     }
@@ -450,7 +419,6 @@ app.get("/play/:id/v/:idx.m3u8", async (req, res) => {
     try {
         const id_live = req.params.id;
         const idx = parseInt(req.params.idx);
-
         const ld = await getLiveData(id_live);
         if (!ld) return res.status(404).type("text/plain").send("#EXTM3U\n# Not found");
 
@@ -464,7 +432,7 @@ app.get("/play/:id/v/:idx.m3u8", async (req, res) => {
             );
         }
 
-        // إعادة كتابة القطع والمفاتيح
+        // Rewriting the selected source's segment and key URLs.
         const baseUrl = r.finalUrl.substring(0, r.finalUrl.lastIndexOf("/") + 1);
         const referer = r.headers?.Referer || r.finalUrl;
         const ua = r.headers?.["User-Agent"] || DEFAULT_AGENT;
