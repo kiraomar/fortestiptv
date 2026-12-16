@@ -408,31 +408,16 @@ app.get("/play/:id.m3u8", async (req, res) => {
             const candidates = buildCandidates(ld);
             if (!candidates.length) return res.status(404).type("text/plain").send("#EXTM3U\n# No URLs");
 
-            console.log(`[play] ${id_live}: resolving ${candidates.length} sources...`);
-
-            const results = await Promise.all(candidates.map(async (c) => {
-                const t0 = Date.now();
-                const r = await Promise.race([
-                    resolveOne(id_live, c, 8000),
-                    new Promise(res => setTimeout(() => res({ success: false, error: "timeout" }), 8500))
-                ]);
-                console.log(`[play] #${c.idx}: ${r.success ? "✅" : "❌"} ${r.success ? `(${Date.now() - t0}ms)` : r.error}`);
-                return { idx: c.idx, resolved: r, latency: Date.now() - t0 };
+            // لا نفحص المصادر أو نرتبها حسب السرعة عند إنشاء القائمة.
+            // نعرضها بترتيب API الأصلي: المصدر 1 أولاً ثم بقية المصادر كخيارات.
+            const variants = candidates.map((c, i) => ({
+                idx: c.idx,
+                quality: LADDER[Math.min(i, LADDER.length - 1)]
             }));
-
-            const success = results.filter(v => v.resolved.success);
-            // توزيع ladder حسب latency (الأسرع = أدنى جودة)
-            success.sort((a, b) => a.latency - b.latency);
-            const variants = success.map((v, i) => {
-                const pos = success.length === 1 ? 3 : Math.floor((i / (success.length - 1)) * (LADDER.length - 1));
-                const q = LADDER[Math.min(pos, LADDER.length - 1)];
-                return { idx: v.idx, resolved: v.resolved, quality: q, latency: v.latency };
-            });
-            variants.sort((a, b) => a.quality.bw - b.quality.bw);
 
             state = { variants };
             masterCache.set(cacheKey, state, 60);
-            console.log(`[play] ${id_live}: ${success.length}/${candidates.length} works`);
+            console.log(`[play] ${id_live}: listed ${variants.length} sources in original order`);
         }
 
         const proto = req.headers["x-forwarded-proto"] || req.protocol;
@@ -444,7 +429,7 @@ app.get("/play/:id.m3u8", async (req, res) => {
             master += `#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,NAME="جرب المصدر 1"\n${srv}/play/${id_live}/v/1.m3u8\n`;
         } else {
             state.variants.forEach(v => {
-                master += `#EXT-X-STREAM-INF:BANDWIDTH=${v.quality.bw},AVERAGE-BANDWIDTH=${v.quality.avg},RESOLUTION=${v.quality.res},NAME="${v.quality.label}"\n`;
+                master += `#EXT-X-STREAM-INF:BANDWIDTH=${v.quality.bw},AVERAGE-BANDWIDTH=${v.quality.avg},RESOLUTION=${v.quality.res},NAME="المصدر ${v.idx}"\n`;
                 master += `${srv}/play/${id_live}/v/${v.idx}.m3u8\n`;
             });
         }
