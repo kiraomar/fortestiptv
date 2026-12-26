@@ -502,6 +502,97 @@ async function stealthFetch(url, headers = {}, timeout = 15000) {
     return { status: 0, error: "both engines failed" };
 }
 
+// ===== جلب مع بدائل هيدرات: بعض السيرفرات (مثل edgenext) ترفض الطلب 403 إذا وصلها Referer/Origin =====
+function stripHeaderNames(h, names) {
+    const out = cleanHeaders(h);
+    const low = names.map(n => String(n).toLowerCase());
+    for (const k of Object.keys(out)) {
+        if (low.includes(k.toLowerCase())) delete out[k];
+    }
+    return out;
+}
+
+function setHeaderCI(h, name, value) {
+    const low = String(name).toLowerCase();
+    const key = Object.keys(h).find(k => k.toLowerCase() === low);
+    if (key) h[key] = value; else h[name] = value;
+    return h;
+}
+
+function buildHeaderVariants(headers, url = "") {
+    const base = cleanHeaders(headers);
+    const list = [base];
+
+    // 1) بدون Referer / Origin
+    const noRef = stripHeaderNames(base, ["referer", "origin"]);
+    list.push(noRef);
+
+    // 2) بدون Referer + User-Agent متصفح كامل
+    const browserUa = { ...noRef };
+    setHeaderCI(browserUa, "User-Agent", DEFAULT_AGENT);
+    list.push(browserUa);
+
+    // 3) إذا ما كان فيه Referer: جرّب إرسال Origin/Referer للمصدر نفسه (مواقع تطلب hotlink protection)
+    if (!hasHeader(base, "referer") && url) {
+        try {
+            const origin = new URL(url).origin + "/";
+            const withRef = { ...browserUa };
+            setHeaderCI(withRef, "Referer", origin);
+            list.push(withRef);
+        } catch (e) {}
+    }
+
+    const seen = new Set();
+    const out = [];
+    for (const h of list) {
+        const key = JSON.stringify(Object.keys(h).map(k => k.toLowerCase()).sort().map(k => {
+            const real = Object.keys(h).find(x => x.toLowerCase() === k) || k;
+            return [k, String(h[real])];
+        }));
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(h);
+    }
+    return out;
+}
+
+// يجرب الهيدرات كما هي، ثم بدون Referer/Origin، ثم بـ UA متصفح — ويرجّع الهيدرات التي نجحت فعلاً
+async function upstreamFetch(url, headers = {}, timeout = 15000) {
+    const variants = buildHeaderVariants(headers, url);
+    let last = { status: 0, error: "fetch failed" };
+
+    for (const h of variants) {
+        let res = null;
+        try {
+            res = await axiosGetRaw(url, h, timeout);
+        } catch (e) {
+            res = { status: 0, error: e.message };
+        }
+        if (isOk(res.status)) {
+            res.usedHeaders = h;
+            return res;
+        }
+        last = res || last;
+        if (!res || res.status === 0) break; // مشكلة شبكة/مهلة — لا نعيد المحاولة
+    }
+
+    if (puppeteer) {
+        for (const h of variants) {
+            try {
+                const p = await puppeteerFetch(url, h);
+                if (p && isOk(p.status)) {
+                    return {
+                        status: p.status, data: p.data,
+                        contentType: (p.contentType || "").toLowerCase(),
+                        engine: "puppeteer", finalUrl: url, usedHeaders: h
+                    };
+                }
+            } catch (e) {}
+        }
+    }
+    return { ...last, usedHeaders: cleanHeaders(headers) };
+}
+
 function extractM3u8FromHtml(html, baseUrl) {
     const set = new Set();
     for (const m of html.matchAll(/(https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*)/gi)) set.add(m[1]);
@@ -547,17 +638,18 @@ async function resolveOne(id_live, c, timeout = 12000) {
         let targetHeaders = cleanHeaders(info.headers);
 
         for (let hop = 0; hop < 4; hop++) {
-            const fetched = await stealthFetch(targetUrl, targetHeaders, timeout);
+            const fetched = await upstreamFetch(targetUrl, targetHeaders, timeout);
+            const okHeaders = cleanHeaders(fetched.usedHeaders || targetHeaders);
 
             if (!isOk(fetched.status)) {
                 if (puppeteer) {
                     const captured = await puppeteerCapture(targetUrl, targetHeaders, 6000);
                     if (captured?.m3u8s?.length) {
                         for (const mu of captured.m3u8s) {
-                            const r = await stealthFetch(mu, withReferer(targetHeaders, targetUrl), 12000);
+                            const r = await upstreamFetch(mu, okHeaders, 12000);
                             if (isOk(r.status)) {
                                 const tb = normalizePlaylist(Buffer.from(r.data).toString('utf-8'));
-                                if (tb) return { success: true, m3u8: tb, finalUrl: r.finalUrl || mu, headers: withReferer(targetHeaders, targetUrl), description: info.description };
+                                if (tb) return { success: true, m3u8: tb, finalUrl: r.finalUrl || mu, headers: cleanHeaders(r.usedHeaders || okHeaders), description: info.description };
                             }
                         }
                     }
@@ -571,24 +663,24 @@ async function resolveOne(id_live, c, timeout = 12000) {
             // 1) HLS من المحتوى فقط — مهما كان الامتداد (m3u8 / html / js / بلا امتداد / مموّه)
             const pl = normalizePlaylist(body);
             if (pl) {
-                return { success: true, m3u8: pl, finalUrl, headers: withReferer(targetHeaders, finalUrl), description: info.description };
+                return { success: true, m3u8: pl, finalUrl, headers: okHeaders, description: info.description };
             }
 
             // 2) جسم JSON يلف رابط بث
             const wrappedUrl = extractUrlFromJsonBody(body, finalUrl);
             if (wrappedUrl && wrappedUrl !== targetUrl) {
                 const parsed = parseDataUrl(wrappedUrl.startsWith("{") ? wrappedUrl : JSON.stringify({ url: wrappedUrl }), null);
-                targetHeaders = mergeHeaders(targetHeaders, parsed.headers);
+                targetHeaders = mergeHeaders(parsed.headers, okHeaders);
                 targetUrl = parsed.url || wrappedUrl;
                 continue;
             }
 
             // 3) صفحة HTML فيها رابط بث
             for (const su of extractM3u8FromHtml(body, finalUrl)) {
-                const r = await stealthFetch(su, withReferer(targetHeaders, finalUrl), 12000);
+                const r = await upstreamFetch(su, okHeaders, 12000);
                 if (isOk(r.status)) {
                     const tb = normalizePlaylist(Buffer.from(r.data).toString('utf-8'));
-                    if (tb) return { success: true, m3u8: tb, finalUrl: r.finalUrl || su, headers: withReferer(targetHeaders, finalUrl), description: info.description };
+                    if (tb) return { success: true, m3u8: tb, finalUrl: r.finalUrl || su, headers: cleanHeaders(r.usedHeaders || okHeaders), description: info.description };
                 }
             }
 
@@ -597,10 +689,10 @@ async function resolveOne(id_live, c, timeout = 12000) {
                 const captured = await puppeteerCapture(targetUrl, targetHeaders, 7000);
                 if (captured?.m3u8s?.length) {
                     for (const mu of captured.m3u8s) {
-                        const r = await stealthFetch(mu, withReferer(targetHeaders, targetUrl), 15000);
+                        const r = await upstreamFetch(mu, okHeaders, 15000);
                         if (isOk(r.status)) {
                             const tb = normalizePlaylist(Buffer.from(r.data).toString('utf-8'));
-                            if (tb) return { success: true, m3u8: tb, finalUrl: r.finalUrl || mu, headers: withReferer(targetHeaders, targetUrl), description: info.description };
+                            if (tb) return { success: true, m3u8: tb, finalUrl: r.finalUrl || mu, headers: cleanHeaders(r.usedHeaders || okHeaders), description: info.description };
                         }
                     }
                 }
@@ -723,6 +815,29 @@ const LADDER = [
 // ==========================================
 // 🎬 MASTER
 // ==========================================
+// تفكيك ماستر متداخل: نأخذ EXT-X-MEDIA + EXT-X-STREAM-INF بعد إعادة كتابتها عبر البروكسي
+// ==========================================
+function flattenMasterInto(m3u8, finalUrl, headers, srv, suffix = "") {
+    const txt = rewritePlaylist(m3u8, finalUrl, cleanHeaders(headers), srv);
+    const lines = txt.split(/\r?\n/);
+    const media = [];
+    const blocks = [];
+    for (let i = 0; i < lines.length; i++) {
+        const l = lines[i].trim();
+        if (!l) continue;
+        if (/^#EXT-X-MEDIA:/i.test(l)) { media.push(l); continue; }
+        if (/^#EXT-X-STREAM-INF/i.test(l)) {
+            let j = i + 1;
+            while (j < lines.length && (!lines[j].trim() || lines[j].trim().startsWith("#"))) j++;
+            const uri = (lines[j] || "").trim();
+            if (uri) blocks.push(l + "\n" + uri);
+            i = j;
+        }
+    }
+    const ns = (s) => suffix ? s.replace(/(GROUP-ID|AUDIO)="([^"]*)"/g, (m, a, val) => `${a}="${val}${suffix}"`) : s;
+    return { media: media.map(ns), blocks: blocks.map(ns) };
+}
+
 app.get("/play/:id.m3u8", async (req, res) => {
     try {
         const id_live = req.params.id;
@@ -771,10 +886,21 @@ app.get("/play/:id.m3u8", async (req, res) => {
         if (!state.variants.length) {
             master += `#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,NAME="جرب المصدر 1"\n${srv}/play/${id_live}/v/1.m3u8\n`;
         } else {
+            const mediaLines = [];
+            const streamBlocks = [];
             state.variants.forEach(v => {
-                master += `#EXT-X-STREAM-INF:BANDWIDTH=${v.quality.bw},AVERAGE-BANDWIDTH=${v.quality.avg},RESOLUTION=${v.quality.res},NAME="سيرفر ${v.idx} - ${v.quality.label}"\n`;
-                master += `${srv}/play/${id_live}/v/${v.idx}.m3u8\n`;
+                const r = v.resolved || {};
+                // إذا كان المصدر نفسه ماستر متعدد الجودات → نفكّه وندخله مباشرةً (Exo لا يقبل ماستر داخل variant)
+                if (r.m3u8 && /#EXT-X-STREAM-INF/i.test(r.m3u8)) {
+                    const f = flattenMasterInto(r.m3u8, r.finalUrl, r.headers || DEFAULT_HEADERS, srv, `-s${v.idx}`);
+                    for (const l of f.media) if (!mediaLines.includes(l)) mediaLines.push(l);
+                    for (const b of f.blocks) streamBlocks.push(b);
+                } else {
+                    streamBlocks.push(`#EXT-X-STREAM-INF:BANDWIDTH=${v.quality.bw},AVERAGE-BANDWIDTH=${v.quality.avg},RESOLUTION=${v.quality.res},NAME="سيرفر ${v.idx} - ${v.quality.label}"\n${srv}/play/${id_live}/v/${v.idx}.m3u8`);
+                }
             });
+            if (mediaLines.length) master += mediaLines.join("\n") + "\n";
+            master += streamBlocks.join("\n") + "\n";
         }
 
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
@@ -810,8 +936,8 @@ app.get("/play/:id/v/:idx.m3u8", async (req, res) => {
         const proto = req.headers["x-forwarded-proto"] || req.protocol;
         const srv = `${proto}://${req.get("host")}`;
 
-        // يُمرَّر المصدر كاملاً بكل هيدراته، والمحتوى يُعامل كـ HLS مهما كان الامتداد
-        const headers = withReferer(r.headers || { ...DEFAULT_HEADERS }, r.finalUrl);
+        // يُمرَّر المصدر كاملاً بكل هيدراته (الهيدرات التي نجحت فعلاً مع المصدر)، والمحتوى يُعامل كـ HLS مهما كان الامتداد
+        const headers = cleanHeaders(r.headers || { ...DEFAULT_HEADERS });
         const processed = rewritePlaylist(r.m3u8, r.finalUrl, headers, srv);
 
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
@@ -830,7 +956,7 @@ app.get("/proxy/key", async (req, res) => {
     try {
         const url = req.query.url;
         if (!url) return res.status(400).send("url required");
-        const r = await stealthFetch(url, proxyHeadersFromQuery(req), 20000);
+        const r = await upstreamFetch(url, proxyHeadersFromQuery(req), 20000);
         if (!isOk(r.status)) return res.status(502).send("key fail");
         res.set("Content-Type", r.contentType || "application/octet-stream");
         res.set("Access-Control-Allow-Origin", "*");
@@ -847,7 +973,7 @@ app.get("/proxy/segment", async (req, res) => {
         if (!url) return res.status(400).send("url required");
         const headers = proxyHeadersFromQuery(req);
         if (req.headers.range && !hasHeader(headers, "range")) headers["Range"] = req.headers.range;
-        const r = await stealthFetch(url, headers, 25000);
+        const r = await upstreamFetch(url, headers, 25000);
         if (!isOk(r.status)) return res.status(502).send("seg fail");
 
         // القطع المموّهة (مثل .js) قد تأتي بـ content-type غير فيديو — نفحص البايتات
@@ -872,7 +998,7 @@ app.get("/proxy/playlist", async (req, res) => {
         const url = req.query.url;
         if (!url) return res.status(400).send("#EXTM3U\n# url required");
         const headers = proxyHeadersFromQuery(req);
-        const r = await stealthFetch(url, headers, 20000);
+        const r = await upstreamFetch(url, headers, 20000);
         if (!isOk(r.status)) return res.status(502).type("text/plain").send("#EXTM3U\n# playlist fail");
 
         const body = Buffer.from(r.data).toString("utf-8");
@@ -882,7 +1008,7 @@ app.get("/proxy/playlist", async (req, res) => {
         const srv = `${proto}://${req.get("host")}`;
 
         if (pl) {
-            const h2 = withReferer(headers, finalUrl);
+            const h2 = cleanHeaders(r.usedHeaders || headers);
             const out = rewritePlaylist(pl, finalUrl, h2, srv);
             res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
             res.setHeader("Access-Control-Allow-Origin", "*");
