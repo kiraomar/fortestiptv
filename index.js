@@ -85,16 +85,268 @@ async function getAllTopics() {
 const DEFAULT_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
 const DEFAULT_HEADERS = { "User-Agent": DEFAULT_AGENT };
 
+function isOk(status) { return status >= 200 && status < 300; }
+
+function cleanHeaders(h) {
+    const out = {};
+    if (!h) return out;
+    if (Array.isArray(h)) {
+        for (const it of h) {
+            if (it && it.name != null && it.value != null) out[String(it.name)] = String(it.value);
+        }
+        return out;
+    }
+    if (typeof h === "object") {
+        for (const k of Object.keys(h)) {
+            if (h[k] == null) continue;
+            out[String(k)] = String(h[k]);
+        }
+    }
+    return out;
+}
+
+function hasHeader(h, name) {
+    const n = String(name).toLowerCase();
+    return Object.keys(h || {}).some(k => k.toLowerCase() === n);
+}
+
+function mergeHeaders(base, extra) {
+    const out = cleanHeaders(base);
+    const ex = cleanHeaders(extra);
+    for (const k of Object.keys(ex)) {
+        if (!hasHeader(out, k)) out[k] = ex[k];
+    }
+    return out;
+}
+
+function withReferer(headers, referer) {
+    const out = cleanHeaders(headers);
+    if (!hasHeader(out, "referer") && referer) out["Referer"] = referer;
+    return out;
+}
+
+function agentToUA(agent) {
+    if (!agent) return DEFAULT_AGENT;
+    const a = String(agent).trim();
+    if (!a || ["redirect", "double_redirect", "advanced", "stop", "all_streams_redirect"].includes(a)) return DEFAULT_AGENT;
+    return a;
+}
+
+function encodeHeadersParam(headers) {
+    try {
+        return Buffer.from(JSON.stringify(cleanHeaders(headers)), "utf8").toString("base64")
+            .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+    } catch (e) { return ""; }
+}
+
+function decodeHeadersParam(s) {
+    try {
+        if (!s) return {};
+        const b64 = String(s).replace(/-/g, "+").replace(/_/g, "/");
+        const obj = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
+        return cleanHeaders(obj);
+    } catch (e) { return {}; }
+}
+
+function proxyHeadersFromQuery(req) {
+    const h = decodeHeadersParam(req.query.h);
+    if (!hasHeader(h, "referer") && req.query.referer) h["Referer"] = String(req.query.referer);
+    if (!hasHeader(h, "user-agent")) h["User-Agent"] = String(req.query.ua || DEFAULT_AGENT);
+    if (!hasHeader(h, "accept")) h["Accept"] = "*/*";
+    if (!hasHeader(h, "accept-language")) h["Accept-Language"] = "en-US,en;q=0.9";
+    return h;
+}
+
+// ===== كشف HLS من المحتوى فقط (بدون الاعتماد على الامتداد) =====
+function looksLikePlaylist(s) {
+    return typeof s === "string" && (s.includes("#EXTM3U") || s.includes("#EXTINF") || s.includes("#EXT-X-"));
+}
+
+function stripToPlaylist(s) {
+    if (!s) return null;
+    const i = s.indexOf("#EXTM3U");
+    if (i >= 0) return s.slice(i);
+    const j = s.search(/#EXT(?:INF|-X-)/);
+    if (j >= 0) return "#EXTM3U\n" + s.slice(j);
+    return null;
+}
+
+function tryPlaylistText(t) {
+    if (!t) return null;
+    if (t.includes("\\n") || t.includes("\\r")) {
+        const un = t.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/\\r/g, "\n");
+        if (looksLikePlaylist(un)) return stripToPlaylist(un);
+    }
+    if (looksLikePlaylist(t)) return stripToPlaylist(t);
+    return null;
+}
+
+function normalizePlaylist(input) {
+    if (input == null) return null;
+    let s = Buffer.isBuffer(input) ? input.toString("utf8") : String(input);
+    s = s.replace(/^\uFEFF/, "").trim();
+    if (!s) return null;
+
+    // أسطر مقسومة بـ \n حرفية
+    const direct = tryPlaylistText(s);
+    if (direct) return direct;
+
+    // مُرمّز URL-encode
+    if (s.includes("%23EXT") || s.includes("%23")) {
+        try {
+            const d = decodeURIComponent(s);
+            const r = tryPlaylistText(d);
+            if (r) return r;
+        } catch (e) {}
+    }
+
+    // base64
+    if (/^[A-Za-z0-9+/=\s_-]+$/.test(s) && s.length > 12) {
+        try {
+            const d = Buffer.from(s.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8");
+            const r = tryPlaylistText(d);
+            if (r) return r;
+        } catch (e) {}
+    }
+
+    // JSON يلف قائمة أو رابطاً
+    if (s.startsWith("{") || s.startsWith("[")) {
+        try {
+            const j = JSON.parse(s);
+            const found = findPlaylistInJson(j);
+            if (found?.text) return tryPlaylistText(found.text);
+        } catch (e) {}
+    }
+    return null;
+}
+
+function findPlaylistInJson(j, depth = 0) {
+    if (depth > 5 || j == null) return null;
+    if (typeof j === "string") {
+        const t = j.replace(/^\uFEFF/, "").trim();
+        if (looksLikePlaylist(t)) return { text: t };
+        if (/^[A-Za-z0-9+/=]{16,}$/.test(t)) {
+            try {
+                const d = Buffer.from(t, "base64").toString("utf8");
+                if (looksLikePlaylist(d)) return { text: d };
+            } catch (e) {}
+        }
+        return null;
+    }
+    if (Array.isArray(j)) {
+        for (const v of j) { const r = findPlaylistInJson(v, depth + 1); if (r) return r; }
+        return null;
+    }
+    if (typeof j === "object") {
+        for (const k of ["playlist", "m3u8", "content", "data", "text", "body", "result", "url", "link", "stream"]) {
+            if (k in j) { const r = findPlaylistInJson(j[k], depth + 1); if (r) return r; }
+        }
+        for (const k of Object.keys(j)) {
+            const r = findPlaylistInJson(j[k], depth + 1);
+            if (r) return r;
+        }
+    }
+    return null;
+}
+
+function findUrlInJson(j, depth = 0) {
+    if (depth > 5 || j == null) return null;
+    if (typeof j === "string") {
+        const t = j.trim();
+        return /^https?:\/\//i.test(t) ? t : null;
+    }
+    if (Array.isArray(j)) {
+        for (const v of j) { const r = findUrlInJson(v, depth + 1); if (r) return r; }
+        return null;
+    }
+    if (typeof j === "object") {
+        for (const k of ["url", "link", "stream", "src", "file", "playlist", "m3u8", "data", "result"]) {
+            if (k in j) { const r = findUrlInJson(j[k], depth + 1); if (r) return r; }
+        }
+    }
+    return null;
+}
+
+function extractUrlFromJsonBody(body, baseUrl) {
+    const s = String(body || "").trim();
+    if (!s.startsWith("{") && !s.startsWith("[")) return null;
+    try {
+        const j = JSON.parse(s);
+        const u = findUrlInJson(j);
+        if (!u) return null;
+        return new URL(u, baseUrl).href;
+    } catch (e) { return null; }
+}
+
+// إعادة كتابة قائمة HLS: كل URI يمر عبر البروكسي حاملاً كل الهيدرات
+function rewritePlaylist(text, baseUrl, headers, srv) {
+    const hq = encodeHeadersParam(headers);
+    const abs = (u) => {
+        const t = String(u || "").trim();
+        if (!t) return t;
+        if (/^(https?:|data:|skd:)/i.test(t)) return t;
+        try { return new URL(t, baseUrl).href; } catch (e) { return t; }
+    };
+    const wrap = (endpoint, u) => {
+        const full = abs(u);
+        if (!full) return full;
+        if (/^(data:|skd:)/i.test(full)) return full;
+        return `${srv}${endpoint}?url=${encodeURIComponent(full)}&h=${hq}`;
+    };
+
+    const lines = String(text || "").split(/\r?\n/);
+    const out = [];
+    let nextIsPlaylist = false;
+    for (const raw of lines) {
+        const line = raw.trim();
+        if (!line) { out.push(raw); continue; }
+        if (line.startsWith("#")) {
+            let newLine = line;
+            if (/URI="/i.test(line)) {
+                newLine = line.replace(/URI="([^"]*)"/gi, (m, uri) => {
+                    if (!uri) return m;
+                    if (/^#EXT-X-(KEY|SESSION-KEY)/i.test(line)) return `URI="${wrap("/proxy/key", uri)}"`;
+                    if (/^#EXT-X-(MAP|PART|PRELOAD-HINT)/i.test(line)) return `URI="${wrap("/proxy/segment", uri)}"`;
+                    if (/^#EXT-X-(MEDIA|I-FRAME-STREAM-INF|RENDITION-REPORT)/i.test(line)) return `URI="${wrap("/proxy/playlist", uri)}"`;
+                    return `URI="${wrap("/proxy/segment", uri)}"`;
+                });
+            }
+            if (/^#EXT-X-STREAM-INF/i.test(line)) nextIsPlaylist = true;
+            out.push(newLine);
+            continue;
+        }
+        out.push(wrap(nextIsPlaylist ? "/proxy/playlist" : "/proxy/segment", line));
+        nextIsPlaylist = false;
+    }
+    return out.join("\n");
+}
+
+function sniffSegmentContentType(buf) {
+    if (!buf || !buf.length) return null;
+    if (buf[0] === 0x47 && (buf.length < 189 || buf[188] === 0x47)) return "video/mp2t";
+    const head = Buffer.from(buf.slice(0, 64)).toString("latin1");
+    if (/(ftyp|styp|moof|sidx|moov)/.test(head)) return "video/mp4";
+    return null;
+}
+
 function parseDataUrl(dataUrl, fallbackAgent) {
     try {
-        const obj = JSON.parse(dataUrl);
-        const url = obj.url || "";
+        const obj = (typeof dataUrl === "string") ? JSON.parse(dataUrl) : (dataUrl || {});
+        const url = obj.url || obj.link || "";
         const agent = obj.agent || fallbackAgent || DEFAULT_AGENT;
-        const headers = obj.headers || {};
-        if (!headers["User-Agent"] && !headers["user-agent"]) headers["User-Agent"] = agent;
-        return { url, agent, headers, drm: obj.drm || null, mediatype: obj.mediatype || null, iframe: obj.iframe || null, description: obj.description || "" };
+        const headers = cleanHeaders(obj.headers || {});
+        const cookie = obj.cookie || obj.cookies;
+        if (cookie && !hasHeader(headers, "cookie")) headers["Cookie"] = String(cookie);
+        if (obj.referer && !hasHeader(headers, "referer")) headers["Referer"] = String(obj.referer);
+        if (obj.origin && !hasHeader(headers, "origin")) headers["Origin"] = String(obj.origin);
+        if (!hasHeader(headers, "user-agent")) headers["User-Agent"] = agentToUA(agent);
+        return {
+            url, agent, headers,
+            drm: obj.drm || null, mediatype: obj.mediatype || null, iframe: obj.iframe || null,
+            description: obj.description || "", acceptSSL: obj.acceptSSL, swap: obj.swap || null
+        };
     } catch (e) {
-        return { url: dataUrl, agent: fallbackAgent || DEFAULT_AGENT, headers: { ...DEFAULT_HEADERS }, drm: null, mediatype: null, iframe: null, description: "" };
+        return { url: (typeof dataUrl === "string") ? dataUrl : "", agent: fallbackAgent || DEFAULT_AGENT, headers: { ...DEFAULT_HEADERS }, drm: null, mediatype: null, iframe: null, description: "" };
     }
 }
 
@@ -212,21 +464,40 @@ async function puppeteerFetch(url, headers = {}) {
     } finally { if (page) await page.close().catch(() => {}); }
 }
 
+async function axiosGetRaw(url, headers = {}, timeout = 15000, maxHops = 8) {
+    let cur = url;
+    const h = { "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9", ...headers };
+    for (let hop = 0; hop < maxHops; hop++) {
+        const res = await axios.get(cur, {
+            headers: h, timeout, httpsAgent: SSL_AGENT, maxRedirects: 0,
+            validateStatus: () => true, responseType: "arraybuffer", decompress: true
+        });
+        const loc = res.headers && res.headers.location;
+        if ([301, 302, 303, 307, 308].includes(res.status) && loc) {
+            cur = new URL(String(loc), cur).href;
+            continue;
+        }
+        return {
+            status: res.status,
+            data: res.data,
+            contentType: String(res.headers["content-type"] || "").toLowerCase(),
+            headers: res.headers || {},
+            finalUrl: cur,
+            engine: "axios"
+        };
+    }
+    return { status: 0, error: "too many redirects" };
+}
+
 async function stealthFetch(url, headers = {}, timeout = 15000) {
     try {
-        const res = await axios.get(url, {
-            headers: { "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9", ...headers },
-            timeout, httpsAgent: SSL_AGENT, maxRedirects: 10,
-            validateStatus: () => true, responseType: 'arraybuffer', decompress: true
-        });
-        if (res.status === 200) {
-            return { status: 200, data: res.data, contentType: (res.headers['content-type'] || '').toLowerCase(), engine: 'axios' };
-        }
+        const res = await axiosGetRaw(url, headers, timeout);
+        if (isOk(res.status)) return res;
     } catch (e) {}
 
     const p = await puppeteerFetch(url, headers);
-    if (p && p.status === 200) {
-        return { status: 200, data: p.data, contentType: (p.contentType || '').toLowerCase(), engine: 'puppeteer' };
+    if (p && isOk(p.status)) {
+        return { status: p.status, data: p.data, contentType: (p.contentType || '').toLowerCase(), engine: 'puppeteer', finalUrl: url };
     }
     return { status: 0, error: "both engines failed" };
 }
@@ -257,90 +528,87 @@ function extractM3u8FromHtml(html, baseUrl) {
 // ==========================================
 async function resolveOne(id_live, c, timeout = 12000) {
     try {
+        const cHeaders = cleanHeaders(c.headers || {});
         let info = null;
         if (c.agent === "redirect" || c.agent === "double_redirect") {
             info = await resolveRedirectUrl(id_live, c.url);
         } else {
-            info = parseDataUrl(c.url.startsWith("{") ? c.url : JSON.stringify({ url: c.url, agent: c.agent }), c.agent);
+            const raw = c.url.startsWith("{") ? c.url : JSON.stringify({ url: c.url, agent: c.agent });
+            info = parseDataUrl(raw, c.agent);
         }
         if (!info || !info.url) return { success: false, error: "redirect failed" };
 
+        // ادمج هيدرات المصدر كاملة مع هيدرات نتيجة التوجيه
+        info.headers = mergeHeaders(info.headers, cHeaders);
+        if (!Object.keys(info.headers).length) info.headers = { ...DEFAULT_HEADERS };
         if (!info.description && c.description) info.description = c.description;
 
-        const fetched = await stealthFetch(info.url, info.headers || DEFAULT_HEADERS, timeout);
-        if (fetched.status !== 200) {
-            if (puppeteer && !info.url.includes(".m3u8")) {
-                const captured = await puppeteerCapture(info.url, info.headers || DEFAULT_HEADERS, 6000);
+        let targetUrl = info.url;
+        let targetHeaders = cleanHeaders(info.headers);
+
+        for (let hop = 0; hop < 4; hop++) {
+            const fetched = await stealthFetch(targetUrl, targetHeaders, timeout);
+
+            if (!isOk(fetched.status)) {
+                if (puppeteer) {
+                    const captured = await puppeteerCapture(targetUrl, targetHeaders, 6000);
+                    if (captured?.m3u8s?.length) {
+                        for (const mu of captured.m3u8s) {
+                            const r = await stealthFetch(mu, withReferer(targetHeaders, targetUrl), 12000);
+                            if (isOk(r.status)) {
+                                const tb = normalizePlaylist(Buffer.from(r.data).toString('utf-8'));
+                                if (tb) return { success: true, m3u8: tb, finalUrl: r.finalUrl || mu, headers: withReferer(targetHeaders, targetUrl), description: info.description };
+                            }
+                        }
+                    }
+                }
+                return { success: false, error: `fetch ${fetched.error || fetched.status}` };
+            }
+
+            const body = Buffer.from(fetched.data).toString('utf-8');
+            const finalUrl = fetched.finalUrl || targetUrl;
+
+            // 1) HLS من المحتوى فقط — مهما كان الامتداد (m3u8 / html / js / بلا امتداد / مموّه)
+            const pl = normalizePlaylist(body);
+            if (pl) {
+                return { success: true, m3u8: pl, finalUrl, headers: withReferer(targetHeaders, finalUrl), description: info.description };
+            }
+
+            // 2) جسم JSON يلف رابط بث
+            const wrappedUrl = extractUrlFromJsonBody(body, finalUrl);
+            if (wrappedUrl && wrappedUrl !== targetUrl) {
+                const parsed = parseDataUrl(wrappedUrl.startsWith("{") ? wrappedUrl : JSON.stringify({ url: wrappedUrl }), null);
+                targetHeaders = mergeHeaders(targetHeaders, parsed.headers);
+                targetUrl = parsed.url || wrappedUrl;
+                continue;
+            }
+
+            // 3) صفحة HTML فيها رابط بث
+            for (const su of extractM3u8FromHtml(body, finalUrl)) {
+                const r = await stealthFetch(su, withReferer(targetHeaders, finalUrl), 12000);
+                if (isOk(r.status)) {
+                    const tb = normalizePlaylist(Buffer.from(r.data).toString('utf-8'));
+                    if (tb) return { success: true, m3u8: tb, finalUrl: r.finalUrl || su, headers: withReferer(targetHeaders, finalUrl), description: info.description };
+                }
+            }
+
+            // 4) Puppeteer dynamic
+            if (puppeteer) {
+                const captured = await puppeteerCapture(targetUrl, targetHeaders, 7000);
                 if (captured?.m3u8s?.length) {
                     for (const mu of captured.m3u8s) {
-                        const r = await stealthFetch(mu, { ...info.headers, "Referer": info.url }, 12000);
-                        if (r.status === 200) {
-                            const tb = Buffer.from(r.data).toString('utf-8');
-                            if (tb.trim().startsWith('#EXTM3U')) {
-                                return { success: true, m3u8: tb, finalUrl: mu, headers: { ...info.headers, "Referer": info.url }, description: info.description };
-                            }
+                        const r = await stealthFetch(mu, withReferer(targetHeaders, targetUrl), 15000);
+                        if (isOk(r.status)) {
+                            const tb = normalizePlaylist(Buffer.from(r.data).toString('utf-8'));
+                            if (tb) return { success: true, m3u8: tb, finalUrl: r.finalUrl || mu, headers: withReferer(targetHeaders, targetUrl), description: info.description };
                         }
                     }
                 }
             }
-            return { success: false, error: `fetch ${fetched.error || fetched.status}` };
+
+            return { success: false, error: "no m3u8 found" };
         }
-
-        const body = Buffer.from(fetched.data).toString('utf-8');
-        const isM3u8 = body.trim().startsWith('#EXTM3U') || fetched.contentType.includes('mpegurl') || fetched.contentType.includes('m3u8');
-
-        if (isM3u8) {
-            // master playlist → اختر أول variant
-            if (body.includes('#EXT-X-STREAM-INF')) {
-                const lines = body.split('\n');
-                for (let i = 0; i < lines.length; i++) {
-                    if (lines[i].trim().startsWith('#EXT-X-STREAM-INF')) {
-                        const next = lines[i + 1]?.trim();
-                        if (next && !next.startsWith('#')) {
-                            const subUrl = next.startsWith('http') ? next : new URL(next, info.url).href;
-                            const subRes = await stealthFetch(subUrl, { ...info.headers, "Referer": info.url }, 12000);
-                            if (subRes.status === 200) {
-                                const subBody = Buffer.from(subRes.data).toString('utf-8');
-                                if (subBody.trim().startsWith('#EXTM3U')) {
-                                    return { success: true, m3u8: subBody, finalUrl: subUrl, headers: { ...info.headers, "Referer": info.url }, description: info.description };
-                                }
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-            return { success: true, m3u8: body, finalUrl: info.url, headers: info.headers, description: info.description };
-        }
-
-        // HTML → استخراج ثابت
-        for (const su of extractM3u8FromHtml(body, info.url)) {
-            const r = await stealthFetch(su, { ...(info.headers || DEFAULT_HEADERS), "Referer": info.url }, 12000);
-            if (r.status === 200) {
-                const tb = Buffer.from(r.data).toString('utf-8');
-                if (tb.trim().startsWith('#EXTM3U')) {
-                    return { success: true, m3u8: tb, finalUrl: su, headers: { ...info.headers, "Referer": info.url }, description: info.description };
-                }
-            }
-        }
-
-        // Puppeteer dynamic
-        if (puppeteer) {
-            const captured = await puppeteerCapture(info.url, info.headers || DEFAULT_HEADERS, 7000);
-            if (captured?.m3u8s?.length) {
-                for (const mu of captured.m3u8s) {
-                    const r = await stealthFetch(mu, { ...(info.headers || DEFAULT_HEADERS), "Referer": info.url }, 15000);
-                    if (r.status === 200) {
-                        const tb = Buffer.from(r.data).toString('utf-8');
-                        if (tb.trim().startsWith('#EXTM3U')) {
-                            return { success: true, m3u8: tb, finalUrl: mu, headers: { ...info.headers, "Referer": info.url }, description: info.description };
-                        }
-                    }
-                }
-            }
-        }
-
-        return { success: false, error: "no m3u8 found" };
+        return { success: false, error: "too many hops" };
     } catch (e) { return { success: false, error: e.message }; }
 }
 
@@ -365,19 +633,79 @@ async function getLiveData(id_live) {
 
 function buildCandidates(ld) {
     const out = [];
-    if (ld.url && ld.url !== "empty") out.push({ url: ld.url, agent: ld.agent || "", idx: 1, description: ld.description || "" });
+    const pushCandidate = (rawUrl, rawAgent, description) => {
+        let raw = (typeof rawUrl === "string") ? rawUrl.trim() : "";
+        if (!raw || raw === "empty") return;
+        let agent = rawAgent || "";
+        let url = raw;
+
+        if (raw.startsWith("{")) {
+            try {
+                const obj = JSON.parse(raw);
+                if (obj && (obj.url || obj.link)) {
+                    url = obj.url || obj.link;
+                    agent = obj.agent || agent;
+                }
+            } catch (e) { /* ليس JSON كاملاً */ }
+        }
+        if (!url || url === "empty") return;
+
+        let info;
+        if (raw.startsWith("{")) {
+            info = parseDataUrl(raw, agent || DEFAULT_AGENT);
+            if (!info.url) info = parseDataUrl(JSON.stringify({ url, agent: agent || DEFAULT_AGENT }), agent || DEFAULT_AGENT);
+        } else {
+            info = parseDataUrl(JSON.stringify({ url, agent: agent || DEFAULT_AGENT }), agent || DEFAULT_AGENT);
+        }
+        if (!info.url || info.url === "empty" || info.url.startsWith("{")) return;
+
+        if (!info.description && description) info.description = description;
+        if (!info.description) {
+            const dl = info.url.match(/description_([^_]+)_/i);
+            if (dl) info.description = dl[1];
+        }
+
+        out.push({
+            url: info.url,
+            agent: agent || info.agent || DEFAULT_AGENT,
+            headers: info.headers,
+            drm: info.drm,
+            mediatype: info.mediatype,
+            iframe: info.iframe,
+            description: info.description,
+            idx: out.length + 1
+        });
+    };
+
+    if (ld.url && ld.url !== "empty") pushCandidate(ld.url, ld.agent || "", ld.description || "");
+
     if (ld.backup) {
-        for (const p of ld.backup.split("-;-")) {
-            const t = p.trim();
+        for (const part of String(ld.backup).split("-;-")) {
+            const t = part.trim();
             if (!t) continue;
-            const sp = t.split("--");
-            const u = sp[0]?.trim() || "", a = sp[1]?.trim() || "";
-            if (u && u !== "empty") {
-                let desc = "";
-                const dl = u.match(/description_([^_]+)_/i);
-                if (dl) desc = dl[1];
-                out.push({ url: u, agent: a, idx: out.length + 1, description: desc });
+
+            // إدخال JSON كامل بدون لاحقة agent
+            if (t.startsWith("{")) {
+                try {
+                    const obj = JSON.parse(t);
+                    if (obj && (obj.url || obj.link)) {
+                        pushCandidate(t, obj.agent || ld.agent || "", obj.description || "");
+                        continue;
+                    }
+                } catch (e) { /* قد يكون JSON وبعده -- agent */ }
             }
+
+            const sp = t.split("--");
+            let u = t, a = "";
+            if (sp.length > 1) {
+                a = sp.pop().trim();
+                u = sp.join("--").trim();
+            }
+            if (!u || u === "empty") continue;
+            let desc = "";
+            const dl = u.match(/description_([^_]+)_/i);
+            if (dl) desc = dl[1];
+            pushCandidate(u, a || ld.agent || "", desc);
         }
     }
     return out;
@@ -444,7 +772,7 @@ app.get("/play/:id.m3u8", async (req, res) => {
             master += `#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,NAME="جرب المصدر 1"\n${srv}/play/${id_live}/v/1.m3u8\n`;
         } else {
             state.variants.forEach(v => {
-                master += `#EXT-X-STREAM-INF:BANDWIDTH=${v.quality.bw},AVERAGE-BANDWIDTH=${v.quality.avg},RESOLUTION=${v.quality.res},NAME="${v.quality.label}"\n`;
+                master += `#EXT-X-STREAM-INF:BANDWIDTH=${v.quality.bw},AVERAGE-BANDWIDTH=${v.quality.avg},RESOLUTION=${v.quality.res},NAME="سيرفر ${v.idx} - ${v.quality.label}"\n`;
                 master += `${srv}/play/${id_live}/v/${v.idx}.m3u8\n`;
             });
         }
@@ -472,36 +800,19 @@ app.get("/play/:id/v/:idx.m3u8", async (req, res) => {
         const c = buildCandidates(ld).find(x => x.idx === idx);
         if (!c) return res.status(404).type("text/plain").send("#EXTM3U\n# Variant not found");
 
-        const r = await resolveOne(id_live, c, 12000);
+        const r = await resolveOne(id_live, c, 15000);
         if (!r.success) {
             return res.status(502).type("text/plain").send(
                 `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n# المصدر ${idx}: ${r.error}`
             );
         }
 
-        // إعادة كتابة القطع والمفاتيح
-        const baseUrl = r.finalUrl.substring(0, r.finalUrl.lastIndexOf("/") + 1);
-        const referer = r.headers?.Referer || r.finalUrl;
-        const ua = r.headers?.["User-Agent"] || DEFAULT_AGENT;
         const proto = req.headers["x-forwarded-proto"] || req.protocol;
         const srv = `${proto}://${req.get("host")}`;
 
-        let processed = r.m3u8;
-
-        processed = processed.replace(/#EXT-X-KEY:([^,\n]+)(?:,URI="([^"]+)")?/g, (m, _, ku) => {
-            if (!ku) return m;
-            const full = ku.startsWith("http") ? ku : baseUrl + ku;
-            return m.replace(ku, `${srv}/proxy/key?url=${encodeURIComponent(full)}&referer=${encodeURIComponent(referer)}&ua=${encodeURIComponent(ua)}`);
-        });
-
-        processed = processed.split("\n").map(line => {
-            const t = line.trim();
-            if (t && !t.startsWith("#")) {
-                const full = t.startsWith("http") ? t : baseUrl + t;
-                return `${srv}/proxy/segment?url=${encodeURIComponent(full)}&referer=${encodeURIComponent(referer)}&ua=${encodeURIComponent(ua)}`;
-            }
-            return line;
-        }).join("\n");
+        // يُمرَّر المصدر كاملاً بكل هيدراته، والمحتوى يُعامل كـ HLS مهما كان الامتداد
+        const headers = withReferer(r.headers || { ...DEFAULT_HEADERS }, r.finalUrl);
+        const processed = rewritePlaylist(r.m3u8, r.finalUrl, headers, srv);
 
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
         res.setHeader("Access-Control-Allow-Origin", "*");
@@ -517,33 +828,71 @@ app.get("/play/:id/v/:idx.m3u8", async (req, res) => {
 // ==========================================
 app.get("/proxy/key", async (req, res) => {
     try {
-        const r = await stealthFetch(req.query.url, {
-            "Referer": req.query.referer || "",
-            "User-Agent": req.query.ua || DEFAULT_AGENT,
-            "Accept": "*/*"
-        });
-        if (r.status !== 200) return res.status(502).send("key fail");
-        res.set("Content-Type", "application/octet-stream");
+        const url = req.query.url;
+        if (!url) return res.status(400).send("url required");
+        const r = await stealthFetch(url, proxyHeadersFromQuery(req), 20000);
+        if (!isOk(r.status)) return res.status(502).send("key fail");
+        res.set("Content-Type", r.contentType || "application/octet-stream");
         res.set("Access-Control-Allow-Origin", "*");
         return res.send(r.data);
     } catch (e) { res.status(500).send(e.message); }
 });
 
 // ==========================================
-// 📦 Proxy segment — يمرر الخام (مثل السكربت العامل)
+// 📦 Proxy segment — يمرر الخام مع كل الهيدرات
 // ==========================================
 app.get("/proxy/segment", async (req, res) => {
     try {
-        const r = await stealthFetch(req.query.url, {
-            "Referer": req.query.referer || "",
-            "User-Agent": req.query.ua || DEFAULT_AGENT,
-            "Accept": "*/*"
-        }, 20000);
-        if (r.status !== 200) return res.status(502).send("seg fail");
-        // 🔑 نمرر الـ Content-Type الأصلي — مهم جداً للقطع
-        res.set("Content-Type", r.contentType || "video/mp2t");
+        const url = req.query.url;
+        if (!url) return res.status(400).send("url required");
+        const headers = proxyHeadersFromQuery(req);
+        if (req.headers.range && !hasHeader(headers, "range")) headers["Range"] = req.headers.range;
+        const r = await stealthFetch(url, headers, 25000);
+        if (!isOk(r.status)) return res.status(502).send("seg fail");
+
+        // القطع المموّهة (مثل .js) قد تأتي بـ content-type غير فيديو — نفحص البايتات
+        const sniffed = sniffSegmentContentType(r.data);
+        const upCt = String(r.contentType || "");
+        const isVideoCt = /video\/|mp2t|mp4|mpegurl/i.test(upCt);
+        const ct = sniffed || (isVideoCt ? upCt : "video/mp2t");
+        res.set("Content-Type", ct);
         res.set("Access-Control-Allow-Origin", "*");
         res.set("Cache-Control", "no-cache");
+        if (r.headers && r.headers["content-range"]) res.set("Content-Range", r.headers["content-range"]);
+        if (r.headers && r.headers["accept-ranges"]) res.set("Accept-Ranges", r.headers["accept-ranges"]);
+        return res.send(r.data);
+    } catch (e) { res.status(500).send(e.message); }
+});
+
+// ==========================================
+// 📜 Proxy playlist — قوائم متداخلة (master/variant/renditions) تُعاد كتابتها
+// ==========================================
+app.get("/proxy/playlist", async (req, res) => {
+    try {
+        const url = req.query.url;
+        if (!url) return res.status(400).send("#EXTM3U\n# url required");
+        const headers = proxyHeadersFromQuery(req);
+        const r = await stealthFetch(url, headers, 20000);
+        if (!isOk(r.status)) return res.status(502).type("text/plain").send("#EXTM3U\n# playlist fail");
+
+        const body = Buffer.from(r.data).toString("utf-8");
+        const pl = normalizePlaylist(body);
+        const finalUrl = r.finalUrl || url;
+        const proto = req.headers["x-forwarded-proto"] || req.protocol;
+        const srv = `${proto}://${req.get("host")}`;
+
+        if (pl) {
+            const h2 = withReferer(headers, finalUrl);
+            const out = rewritePlaylist(pl, finalUrl, h2, srv);
+            res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+            res.setHeader("Access-Control-Allow-Origin", "*");
+            res.setHeader("Cache-Control", "no-cache");
+            return res.send(out);
+        }
+
+        // ليس قائمة HLS → مرّره خاماً (قطع/مفاتيح مموّهة)
+        res.set("Content-Type", r.contentType || "application/octet-stream");
+        res.set("Access-Control-Allow-Origin", "*");
         return res.send(r.data);
     } catch (e) { res.status(500).send(e.message); }
 });
@@ -608,7 +957,8 @@ app.get("/stream", async (req, res) => {
     try {
         const id_live = req.query.id_live;
         if (!id_live) return res.status(400).json({ error: true, message: "id_live required" });
-        const data = await fetchWithCache(`stream_${id_live}`, async () => {
+
+        const candidates = await fetchWithCache(`streams_${id_live}`, async () => {
             const p = {
                 "user_id": "_82668_1785761367217_notloggedin.com_dramalive3", "device_id": "e603540e-ed93-47a3-bec6-a15f7f056604",
                 "device_api": "28", "version_name": "187", "language": "ar", "timezone": "Europe/Istanbul",
@@ -623,21 +973,19 @@ app.get("/stream", async (req, res) => {
                 timeout: 15000, responseType: "arraybuffer"
             });
             const liveData = JSON.parse(decryptAES(Buffer.from(r.data).toString("utf-8"))).live || {};
-            let streams = [];
-            if (liveData.url && liveData.url !== "empty") streams.push({ url: liveData.url, agent: liveData.agent || "" });
-            if (liveData.backup) {
-                for (const p of liveData.backup.split("-;-")) {
-                    const t = p.trim();
-                    if (!t) continue;
-                    const sp = t.split("--");
-                    const u = sp[0]?.trim() || "", a = sp[1]?.trim() || "";
-                    if (u && u !== "empty") streams.push({ url: u, agent: a });
-                }
-            }
-            return streams.map((s, i) => {
-                const inner = s.url.startsWith("{") ? s.url : JSON.stringify({ url: s.url, agent: s.agent || DEFAULT_AGENT, acceptSSL: "1", headers: { "User-Agent": s.agent || DEFAULT_AGENT } });
-                return { "result": 0, "message": { "en": "ok", "ar": "تم" }, "data": { "url": inner, "agent": "advanced", "name": `سيرفر ${i + 1}` }, "name": `سيرفر ${i + 1}` };
-            });
+            return buildCandidates(liveData).map(c => ({
+                idx: c.idx, url: c.url, agent: c.agent, headers: c.headers, description: c.description
+            }));
+        });
+
+        const proto = req.headers["x-forwarded-proto"] || req.protocol;
+        const srv = `${proto}://${req.get("host")}`;
+
+        const data = candidates.map((c, i) => {
+            // كل مصدر يُمرَّر عبر سيرفرنا: يمرّر كل هيدراته ويُعامل كمحتوى HLS مهما كان الامتداد
+            const playUrl = `${srv}/play/${encodeURIComponent(id_live)}/v/${c.idx}.m3u8`;
+            const inner = JSON.stringify({ url: playUrl, agent: DEFAULT_AGENT, acceptSSL: "1", headers: { "User-Agent": DEFAULT_AGENT } });
+            return { "result": 0, "message": { "en": "ok", "ar": "تم" }, "data": { "url": inner, "agent": "advanced", "name": `سيرفر ${i + 1}` }, "name": `سيرفر ${i + 1}` };
         });
         res.json(data);
     } catch (e) { res.status(500).json({ error: true, message: e.message }); }
@@ -748,5 +1096,10 @@ app.get("/playlist.m3u", async (req, res) => {
         return res.send(lines.join("\n"));
     } catch (e) { return res.status(500).send("#EXTM3U\n# Error"); }
 });
+
+if (require.main === module) {
+    const PORT = process.env.PORT || 3000;
+    app.listen(PORT, () => console.log(`[server] listening on ${PORT}`));
+}
 
 module.exports = app;
